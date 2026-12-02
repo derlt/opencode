@@ -1,0 +1,141 @@
+name: fork-sync
+
+# Builds the `mistral-vibe` branch on top of the newest upstream release tag and publishes the CLI as a release of
+# this fork. Lives on the fork's default branch (`fork-ci`) because GitHub only runs schedules from there.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (default: newest vX.Y.Z)"
+        required: false
+      force:
+        description: "Build even if this tag and branch head already have a release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/anomalyco/opencode.git
+  FEATURE_BRANCH: mistral-vibe
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out the feature branch
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ env.FEATURE_BRANCH }}
+          fetch-depth: 0
+
+      - name: Pick the upstream tag
+        id: plan
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(git ls-remote --tags --refs upstream 'v*' | awk '{print $2}' | sed 's|refs/tags/||' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          [ -n "$tag" ] || { echo "no upstream release tag found"; exit 1; }
+          feature_sha=$(git rev-parse --short=7 HEAD)
+          release="${tag}-vibe.${feature_sha}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$release" >/dev/null 2>&1; then
+            echo "$release already published; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge the branch into the tag
+        id: merge
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          git config user.name "fork-sync"
+          git config user.email "fork-sync@users.noreply.github.com"
+          git fetch upstream "refs/tags/$TAG:refs/tags/upstream-$TAG" --no-tags
+          git checkout -b integration "upstream-$TAG"
+          if ! git merge --no-ff --no-edit "origin/$FEATURE_BRANCH"; then
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Report a conflict
+        if: failure() && steps.merge.outputs.conflict == 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          title="Merging $FEATURE_BRANCH into $TAG conflicts"
+          if [ -z "$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')" ]; then
+            {
+              echo "The scheduled sync could not merge \`$FEATURE_BRANCH\` into upstream \`$TAG\`."
+              echo
+              echo "Conflicting files:"
+              sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt"
+              echo
+              echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            } > "$RUNNER_TEMP/body.md"
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+      - name: Setup Bun
+        if: steps.plan.outputs.skip != 'true'
+        uses: ./.github/actions/setup-bun
+
+      - name: Test the Vibe provider
+        if: steps.plan.outputs.skip != 'true'
+        working-directory: packages/core
+        run: bun test test/plugin/provider/mistral-vibe --timeout 30000
+
+      - name: Build the CLI
+        if: steps.plan.outputs.skip != 'true'
+        working-directory: packages/cli
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          OPENCODE_CHANNEL: vibe
+        run: |
+          export OPENCODE_VERSION="${TAG#v}"
+          bun run script/build.ts --single
+          ls dist
+          dist/cli-linux-x64/bin/opencode --version
+
+      - name: Package
+        if: steps.plan.outputs.skip != 'true'
+        working-directory: packages/cli
+        run: |
+          tar -czf "$RUNNER_TEMP/opencode-vibe-linux-x64.tar.gz" -C dist/cli-linux-x64 bin package.json
+          (cd "$RUNNER_TEMP" && sha256sum opencode-vibe-linux-x64.tar.gz > opencode-vibe-linux-x64.tar.gz.sha256)
+
+      - name: Publish the release
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          RELEASE: ${{ steps.plan.outputs.release }}
+        run: |
+          feature_sha=$(git rev-parse "origin/$FEATURE_BRANCH")
+          gh release delete "$RELEASE" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$RELEASE" \
+            "$RUNNER_TEMP/opencode-vibe-linux-x64.tar.gz" \
+            "$RUNNER_TEMP/opencode-vibe-linux-x64.tar.gz.sha256" \
+            --target "$feature_sha" \
+            --title "$RELEASE" \
+            --notes "Upstream $TAG with \`$FEATURE_BRANCH\` ($feature_sha) merged in. Linux x64 CLI only. The Vibe provider is behind the \`mistral_vibe\` flag; enable it with OPENCODE_FLAGS=mistral_vibe."
