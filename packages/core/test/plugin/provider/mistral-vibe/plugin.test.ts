@@ -59,6 +59,30 @@ describe("MistralVibePlugin", () => {
     }),
   )
 
+  it.live("lists the full model list when a key is connected, not just Vibe's built-ins", () =>
+    Effect.gen(function* () {
+      yield* addPlugin()
+      yield* connect
+      const models = yield* eventually(vibeModels, (models) => models.length > 0)
+      expect(models).toHaveLength(2)
+      expect(models.some((model) => model.id === "glm-5.3")).toBe(true)
+      expect(models.some((model) => model.id === "mistral-large-4-0")).toBe(true)
+    }),
+  )
+
+  it.live("repairs a list saved without a key when the plugin starts with a connection", () =>
+    Effect.gen(function* () {
+      const store = PluginHost.storage(yield* KV.Service, ID)
+      yield* store.set("models", {
+        models: [{ id: "mistral-large-4-0", name: "Mistral Large 4", efforts: [], images: true }],
+      })
+      yield* connect
+      yield* addPlugin()
+      const models = yield* eventually(vibeModels, (models) => models.some((model) => model.id === "glm-5.3"))
+      expect(models.find((model) => model.id === "glm-5.3")?.status).toBe("active")
+    }),
+  )
+
   it.live("keeps a saved model usable but deprecated when Vibe no longer lists it", () =>
     Effect.gen(function* () {
       const store = PluginHost.storage(yield* KV.Service, ID)
