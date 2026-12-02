@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
+import { mkdtemp } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type {
   LanguageModelV3FunctionTool,
   LanguageModelV3Message,
@@ -338,6 +341,51 @@ describe("VibeSessions", () => {
       expect(saved.get("ses_2")?.replaced).toEqual([])
     } finally {
       await restarted.close()
+    }
+  })
+
+  test("deleting a session after an opencode restart still deletes its Vibe sessions, through a short-lived process", async () => {
+    const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "deleted.log")
+    process.env.FAKE_VIBE_DELETE_LOG = log
+    try {
+      const { store, saved } = memoryStore()
+      const first = sessions(store)
+      await first.run(request("ses_9", asked).value, new AbortController().signal)
+      await first.run(request("ses_9", answered).value, new AbortController().signal)
+      await first.close()
+      expect(saved.get("ses_9")?.vibeSessionId).toBe("sess-1")
+
+      // opencode restarts: no live process, only the store remembers
+      const restarted = sessions(store)
+      await restarted.remove("ses_9")
+      await restarted.close()
+      expect(await Bun.file(log).text()).toBe(JSON.stringify(["sess-1"]) + "\n")
+      expect(saved.has("ses_9")).toBe(false)
+    } finally {
+      delete process.env.FAKE_VIBE_DELETE_LOG
+    }
+  })
+
+  test("a follow-up that Vibe has not seen is injected as a list of blocks, which the real server requires", async () => {
+    const { store, saved } = memoryStore()
+    const manager = sessions(store)
+    try {
+      await manager.run(request("ses_10", asked).value, new AbortController().signal)
+      await manager.run(request("ses_10", answered).value, new AbortController().signal)
+      // A history Vibe has not seen: more user messages than it counted
+      const next: LanguageModelV3Prompt = [
+        ...answered,
+        { role: "assistant", content: [{ type: "text", text: "got value-42" }] },
+        user("second"),
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        user("third"),
+      ]
+      const out = request("ses_10", next)
+      await manager.run(out.value, new AbortController().signal)
+      expect(out.parts.some((part) => part.type === "error")).toBe(false)
+      expect(saved.get("ses_10")).toMatchObject({ replaced: ["sess-1"], userSeen: 3 })
+    } finally {
+      await manager.close()
     }
   })
 

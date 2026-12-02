@@ -376,7 +376,6 @@ export function make(deps: Dependencies): Interface {
       state.model = undefined
       return
     }
-    if (matches) return
     if (state.vibeSessionId) state.replaced.push(state.vibeSessionId)
     const started = await process.rpc.request("session/start", {
       agentConfig: agentConfig(system),
@@ -396,7 +395,7 @@ export function make(deps: Dependencies): Interface {
     if (earlier) {
       await process.rpc.request("session/context/inject", {
         sessionId: state.vibeSessionId,
-        input: earlier,
+        input: [{ type: "text", text: earlier }],
         asMessage: false,
       })
     }
@@ -444,7 +443,13 @@ export function make(deps: Dependencies): Interface {
       })
       sessionId = String((started.state as { session?: { id?: unknown } } | undefined)?.session?.id)
       const earlier = checkpoint(request.prompt, tail, !endsWithUser)
-      if (earlier) await process.rpc.request("session/context/inject", { sessionId, input: earlier, asMessage: false })
+      if (earlier) {
+        await process.rpc.request("session/context/inject", {
+          sessionId,
+          input: [{ type: "text", text: earlier }],
+          asMessage: false,
+        })
+      }
 
       const convert = ConvertVibeStream.make([])
       const done = Promise.withResolvers<void>()
@@ -496,9 +501,24 @@ export function make(deps: Dependencies): Interface {
       await state.queue.catch(() => undefined)
       await releaseHeld(state, "session deleted")
       const doomed = [...state.replaced, ...(state.vibeSessionId ? [state.vibeSessionId] : [])]
-      if (doomed.length > 0 && state.process) {
+      if (doomed.length > 0) {
+        // After a restart no process is live, so a short-lived one with the same home deletes the saved sessions
+        const executable = deps.executable()
+        const process =
+          state.process ??
+          (executable
+            ? await VibeProcess.start({
+                executable,
+                env: await deps.env({}),
+                cwd: deps.cwd,
+                tools: [],
+                clientVersion: deps.clientVersion,
+                spawn: deps.spawn,
+              }).catch(() => undefined)
+            : undefined)
         // Not `session/stop` first: the process stops answering after it
-        await state.process.rpc.request("storage/sessions/delete", { sessionIds: doomed }).catch(() => undefined)
+        await process?.rpc.request("storage/sessions/delete", { sessionIds: doomed }).catch(() => undefined)
+        if (process && process !== state.process) await process.stop()
       }
       await stopProcess(state)
       lives.delete(sessionID)
