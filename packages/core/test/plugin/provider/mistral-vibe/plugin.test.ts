@@ -1,0 +1,92 @@
+import { describe, expect } from "bun:test"
+import { spawn } from "node:child_process"
+import { Effect } from "effect"
+import { Credential } from "@opencode/core/credential"
+import { Integration } from "@opencode/core/integration"
+import { KV } from "@opencode/core/kv"
+import { Model } from "@opencode/core/model"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHost } from "@opencode/core/plugin/host"
+import { ID, make } from "@opencode/core/plugin/provider/mistral-vibe/index"
+import { VibeProvider } from "@opencode/core/plugin/provider/mistral-vibe/provider"
+import { eventually } from "../../../lib/eventually"
+import { testEffect } from "../../../lib/effect"
+import { PluginTestLayer } from "../../fixture"
+
+// Flags are off outside local and dev builds, and tests run on neither
+process.env.OPENCODE_FLAGS = "mistral_vibe"
+
+const it = testEffect(PluginTestLayer)
+const integrationID = Integration.ID.make(VibeProvider.ID)
+const fake = new URL("./lib/fake-vibe.ts", import.meta.url).pathname
+
+const addPlugin = Effect.fn(function* (executable: () => string | undefined = () => process.execPath) {
+  const host = yield* PluginHost.make(yield* Plugin.Service, ID)
+  yield* make({
+    executable,
+    spawn: (path, args, options) =>
+      spawn(path, [fake, ...args], { env: options.env, cwd: options.cwd, stdio: ["pipe", "pipe", "pipe"] }),
+  }).effect(host)
+})
+
+const connect = Effect.gen(function* () {
+  const credentials = yield* Credential.Service
+  return yield* credentials.create({ integrationID, value: Credential.Key.make({ type: "key", key: "secret" }) })
+})
+
+const vibeModels = Effect.gen(function* () {
+  const models = yield* Model.Service
+  return (yield* models.all()).filter((model) => model.providerID === VibeProvider.ID)
+})
+
+describe("MistralVibePlugin", () => {
+  it.live("starts without models, and connecting fills and saves the list from Vibe", () =>
+    Effect.gen(function* () {
+      yield* addPlugin()
+      expect(yield* vibeModels).toEqual([])
+
+      yield* connect
+      const models = yield* eventually(vibeModels, (models) => models.length > 0)
+      const large = models.find((model) => model.id === "mistral-large-4-0")
+      expect(large?.name).toBe("Mistral Large 4")
+      expect(large?.limit).toEqual({ context: 1_048_576, output: 0 })
+      expect(large?.capabilities.input).toEqual(["text", "image"])
+      expect(large?.variants).toContainEqual({ id: Model.VariantID.make("high"), settings: { effort: "high" } })
+      expect(models.find((model) => model.id === "glm-5.3")?.capabilities.input).toEqual(["text"])
+
+      const store = PluginHost.storage(yield* KV.Service, ID)
+      expect(yield* store.get("models")).toHaveProperty("models.length", 2)
+    }),
+  )
+
+  it.live("keeps a saved model usable but deprecated when Vibe no longer lists it", () =>
+    Effect.gen(function* () {
+      const store = PluginHost.storage(yield* KV.Service, ID)
+      yield* store.set("models", {
+        models: [{ id: "mistral-medium-latest", name: "Mistral Medium", efforts: [], images: true }],
+      })
+      yield* addPlugin()
+      yield* connect
+      const models = yield* eventually(vibeModels, (models) => models.some((model) => model.id === "mistral-large-4-0"))
+      expect(models.find((model) => model.id === "mistral-medium-latest")?.status).toBe("deprecated")
+      expect(models.find((model) => model.id === "mistral-large-4-0")?.status).toBe("active")
+    }),
+  )
+
+  it.live("reports a missing Vibe on the connection", () =>
+    Effect.gen(function* () {
+      yield* addPlugin(() => undefined)
+      yield* connect
+      const status = yield* eventually(
+        Effect.gen(function* () {
+          const integration = yield* (yield* Integration.Service).get(integrationID)
+          return integration?.connections[0]?.status
+        }),
+        (status) => status !== undefined,
+      )
+      expect(status).toMatchObject({ status: "needs_auth" })
+      expect(JSON.stringify(status)).toContain("uv tool install mistral-vibe")
+      expect(yield* vibeModels).toEqual([])
+    }),
+  )
+})

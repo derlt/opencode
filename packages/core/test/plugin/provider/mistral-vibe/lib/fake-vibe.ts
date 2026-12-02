@@ -1,0 +1,198 @@
+// A stand-in for `vibe-app-server --agent-socket PATH`. It speaks the wire protocol recorded from Vibe 3.2.0 (see fixtures/): it
+// connects to opencode's socket for `agent/initialize`, answers stdio JSON-RPC, and for each turn makes one
+// `opencode.lookup` call on the socket before answering. Run it with `bun fake-vibe.ts --agent-socket PATH`.
+import { createConnection } from "node:net"
+import { createInterface } from "node:readline"
+
+const socketPath = process.argv[process.argv.indexOf("--agent-socket") + 1]!
+const mode = process.env.FAKE_VIBE_MODE ?? "ok"
+
+type Reply = Record<string, unknown>
+
+const socketRequest = (message: Reply) =>
+  new Promise<Reply>((resolve, reject) => {
+    const connection = createConnection(socketPath)
+    let buffer = ""
+    connection.setEncoding("utf8")
+    connection.on("connect", () => connection.write(JSON.stringify(message) + "\n"))
+    connection.on("data", (chunk: string) => {
+      buffer += chunk
+      if (buffer.includes("\n")) resolve(JSON.parse(buffer.split("\n")[0]!))
+    })
+    connection.on("end", () => buffer || reject(new Error("closed")))
+    connection.on("error", reject)
+  })
+
+const write = (message: Reply) => process.stdout.write(JSON.stringify(message) + "\n")
+let eventId = 0
+const notify = (method: string, params: Reply) =>
+  write({ jsonrpc: "2.0", method, params: { eventId: ++eventId, sessionId: "sess-1", ...params } })
+
+const handshake = await socketRequest({
+  jsonrpc: "2.0",
+  id: 1,
+  method: "agent/initialize",
+  params: { protocolVersion: mode === "bad-handshake" ? 3 : 2, vibeVersion: "3.2.0" },
+})
+if (handshake.error) process.exit(3)
+// A process offered no tools (a title or summary) has nothing to call, as in the real Vibe
+const noTools = ((handshake.result as Reply | undefined)?.tools as unknown[] | undefined)?.length === 0
+
+const stats = (calls: number, prompt: number, completion: number) =>
+  notify("session/statsUpdated", {
+    stats: {
+      modelCalls: calls,
+      sessionPromptTokens: prompt,
+      sessionCompletionTokens: completion,
+      sessionCachedTokens: 0,
+      contextTokens: prompt,
+    },
+  })
+
+let turns = 0
+let activeModel = "none"
+let lastBlocks = ""
+// Like the real server: no session method works until a session is started or resumed on this connection
+let attached = false
+const lines = createInterface({ input: process.stdin })
+lines.on("line", async (line) => {
+  const message = JSON.parse(line) as { id?: number; method: string; params: Reply }
+  if (message.id === undefined) return
+  const reply = (result: Reply) => write({ jsonrpc: "2.0", id: message.id, result })
+  if (message.method === "initialize") return reply({ serverInfo: { version: "3.2.0" }, cliAuthMechanism: "api_key" })
+  if (message.method === "config/read")
+    return reply({
+      config: {
+        models: [
+          {
+            name: "mistral-large-4-0",
+            alias: "mistral-large-4-0",
+            displayName: "Mistral Large 4",
+            maxContextLength: 1048576,
+            thinkingLevels: ["low", "medium", "high"],
+            supportsImages: true,
+          },
+          {
+            name: "glm-5.3",
+            alias: "glm-5.3",
+            displayName: "GLM 5.3",
+            maxContextLength: 1048576,
+            thinkingLevels: [],
+            supportsImages: false,
+          },
+        ],
+      },
+    })
+  if (message.method === "session/start") {
+    attached = true
+    activeModel = String(message.params.model ?? "default")
+    return reply({ state: { session: { id: "sess-1" } } })
+  }
+  if (message.method === "session/resume") {
+    // The real server rejects any field it does not know, such as `model`
+    if ("model" in message.params || "reasoningEffort" in message.params)
+      return write({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: "invalid_params", message: "Extra inputs are not permitted" },
+      })
+    attached = true
+    // The real server carries its event numbers on after a resume (recorded: 1003, then 1004, ...)
+    eventId = 1000
+    return reply({ lastEventId: eventId, state: { session: { id: "sess-1" }, history: [] } })
+  }
+  if (message.method === "config/model/write") {
+    activeModel = String(message.params.modelAlias)
+    return reply({ runtime: { config: { activeModel: { alias: String(message.params.modelAlias) } } } })
+  }
+  if (message.method === "session/context/inject") return reply({ entries: [] })
+  if (message.method === "turn/interrupt" || message.method === "turn/steer" || message.method === "session/delete")
+    return reply({})
+  if (!attached && ["turn/start", "config/model/write", "session/context/inject"].includes(message.method))
+    return write({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: "conflict", message: "Start, resume, or continue a session before using this method" },
+    })
+  if (message.method === "turn/start") {
+    lastBlocks = JSON.stringify(message.params.message)
+    reply({ turn: { id: "turn-1", status: "in_progress" } })
+    turns += 1
+    notify("turn/started", { turn: { id: "turn-1" } })
+    if (noTools) {
+      notify("history/entryAdded", {
+        entry: {
+          id: "assistant-1",
+          type: "message",
+          role: "assistant",
+          generationStatus: "in_progress",
+          content: [{ type: "text", text: `plain ${lastBlocks.length}` }],
+        },
+      })
+      notify("history/entryUpdated", {
+        entryId: "assistant-1",
+        patch: [{ op: "replace", path: "/generationStatus", value: "completed" }],
+      })
+      stats(1, 10, 2)
+      notify("turn/completed", { turn: { id: "turn-1", status: "completed" } })
+      return
+    }
+    notify("history/entryAdded", {
+      entry: {
+        id: "effect-1",
+        type: "effect",
+        title: "opencode.lookup",
+        toolCallId: "call-1",
+        state: { status: "running" },
+      },
+    })
+    stats(1, 100, 10)
+    const answer = await socketRequest({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        callbackId: "cb-1",
+        name: "opencode.lookup",
+        input: { key: "alpha" },
+        toolCallId: "call-1",
+        caller: { sessionId: "sess-1" },
+      },
+    })
+    const result = answer.result as Reply | undefined
+    const output = result?.error ? `error: ${String((result.error as Reply).message)}` : result?.output
+    notify("history/entryUpdated", {
+      entryId: "effect-1",
+      patch: [{ op: "replace", path: "/state/status", value: "completed" }],
+    })
+    // What Vibe's automatic compaction looks like (recorded in fixtures/s17-compaction.jsonl): a checkpoint entry, no session/compacted
+    if (mode === "compact")
+      notify("history/entryAdded", {
+        entry: { id: "checkpoint-compaction-1", type: "checkpoint", kind: "compaction", message: "Compacting context" },
+      })
+    notify("history/entryAdded", {
+      entry: {
+        id: "assistant-1",
+        type: "message",
+        role: "assistant",
+        generationStatus: "in_progress",
+        content: [
+          {
+            type: "text",
+            text: `got ${String(output)} via ${activeModel}${lastBlocks.includes('"image"') ? " with an image: " + lastBlocks : ""}`,
+          },
+        ],
+      },
+    })
+    notify("history/entryUpdated", {
+      entryId: "assistant-1",
+      patch: [{ op: "replace", path: "/generationStatus", value: "completed" }],
+    })
+    stats(2, 220, 25)
+    notify("turn/completed", { turn: { id: "turn-1", status: "completed" } })
+    return
+  }
+  write({ jsonrpc: "2.0", id: message.id, error: { code: "method_not_found", message: message.method } })
+})
+lines.on("close", () => process.exit(0))
+void turns
