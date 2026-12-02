@@ -27,6 +27,7 @@ env:
   UPSTREAM_URL: https://github.com/anomalyco/opencode.git
   FEATURE_BRANCH: mistral-vibe
   GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   build:
