@@ -22,6 +22,7 @@ import { GoogleVertexPlugin } from "./provider/google-vertex.js"
 import { KongPlugin } from "./provider/kong.js"
 import { LiteLLMPlugin } from "./provider/litellm.js"
 import { LMStudioPlugin } from "./provider/lmstudio.js"
+import { MistralVibePlugin } from "./provider/mistral-vibe/index.js"
 import { ModalPlugin } from "./provider/modal.js"
 import { NeonPlugin } from "./provider/neon.js"
 import { OllamaPlugin } from "./provider/ollama.js"
@@ -78,4 +79,5 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
   ZenmuxPlugin,
   ClaudeContextCapsPlugin,
   ClaudeAgentPlugin,
+  MistralVibePlugin,
 ]
