@@ -1,6 +1,7 @@
 // A stand-in for `vibe-app-server --agent-socket PATH`. It speaks the wire protocol recorded from Vibe 3.2.0 (see fixtures/): it
 // connects to opencode's socket for `agent/initialize`, answers stdio JSON-RPC, and for each turn makes one
 // `opencode.lookup` call on the socket before answering. Run it with `bun fake-vibe.ts --agent-socket PATH`.
+import { appendFileSync } from "node:fs"
 import { createConnection } from "node:net"
 import { createInterface } from "node:readline"
 
@@ -105,7 +106,23 @@ lines.on("line", async (line) => {
     activeModel = String(message.params.modelAlias)
     return reply({ runtime: { config: { activeModel: { alias: String(message.params.modelAlias) } } } })
   }
-  if (message.method === "session/context/inject") return reply({ entries: [] })
+  if (message.method === "storage/sessions/delete") {
+    // Recorded for tests: the fake is a separate process, so a file is the only way out
+    if (process.env.FAKE_VIBE_DELETE_LOG)
+      appendFileSync(process.env.FAKE_VIBE_DELETE_LOG, JSON.stringify(message.params.sessionIds) + "\n")
+    return reply({})
+  }
+  if (message.method === "session/context/inject") {
+    // The real server rejects a string here: `input` is a list of content blocks (protocol.py, ContextInjectParams)
+    const input = message.params.input
+    if (!Array.isArray(input))
+      return write({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: "invalid_params", message: "input: Input should be a valid list" },
+      })
+    return reply({ entries: [] })
+  }
   if (message.method === "turn/interrupt" || message.method === "turn/steer" || message.method === "session/delete")
     return reply({})
   if (!attached && ["turn/start", "config/model/write", "session/context/inject"].includes(message.method))
