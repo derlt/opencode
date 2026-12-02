@@ -116,7 +116,11 @@ export function make(
 
     /** An opencode tool call arrived on the socket. `undefined` parts mean it was refused and answered with an error. */
     call(call: VibeSocket.Call): Output {
-      if (done) return { parts: [] }
+      if (done) {
+        // Unanswered, Vibe would hold the connection open for `toolTimeoutSeconds`
+        call.answer({ error: { message: "The step already ended" } })
+        return { parts: [] }
+      }
       const toolName = VibeToolNames.original(call.name, tools)
       if (!toolName || call.parentSessionId) {
         call.answer({ error: { message: `${call.name} is not available here` } })

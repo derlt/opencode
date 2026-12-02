@@ -84,13 +84,17 @@ export async function start(options: Options): Promise<Interface> {
   }
 
   const timeout = options.startTimeoutMs ?? 60_000
+  const startTimer: { current?: ReturnType<typeof setTimeout> } = {}
   const failed = await Promise.race([
     socket.ready.then(() => undefined),
     exited.then((code) => new Error(`Vibe exited with code ${code ?? "unknown"} before it started. ${stderr.trim()}`)),
-    new Promise<Error>((resolve) =>
-      setTimeout(() => resolve(new Error("Vibe did not start in time")), timeout).unref(),
-    ),
-  ]).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
+    new Promise<Error>((resolve) => {
+      startTimer.current = setTimeout(() => resolve(new Error("Vibe did not start in time")), timeout)
+      startTimer.current.unref()
+    }),
+  ])
+    .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
+    .finally(() => clearTimeout(startTimer.current))
   if (failed) {
     await stop()
     throw failed

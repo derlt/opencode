@@ -89,4 +89,16 @@ describe("VibeProcess", () => {
       VIBE_AGENT_MAX_OUTPUT_TOKENS: "4096",
     })
   })
+
+  test("an empty model list is not sent, because Vibe rejects it and ignores the variable with a vague warning", () => {
+    expect(VibeEnv.make({ home: "/h", models: [], inherited: {} }).VIBE_MODELS).toBeUndefined()
+    const env = VibeEnv.make({
+      home: "/h",
+      models: [{ name: "n", alias: "a", autoCompactThreshold: 5 }],
+      inherited: {},
+    })
+    expect(JSON.parse(env.VIBE_MODELS!)).toEqual([
+      { name: "n", alias: "a", provider: "mistral", auto_compact_threshold: 5 },
+    ])
+  })
 })

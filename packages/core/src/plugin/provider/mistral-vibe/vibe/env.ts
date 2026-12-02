@@ -51,7 +51,8 @@ export function make(options: Options): Record<string, string> {
       ? {}
       : { VIBE_API_STREAM_IDLE_TIMEOUT: String(options.chunkTimeoutSeconds) }),
     ...(options.maxOutputTokens === undefined ? {} : { VIBE_AGENT_MAX_OUTPUT_TOKENS: String(options.maxOutputTokens) }),
-    ...(options.models
+    // An empty list is rejected by Vibe ("models: value_error"), which drops the variable and its warning hides the cause
+    ...(options.models && options.models.length > 0
       ? {
           VIBE_MODELS: JSON.stringify(
             options.models.map((model) => ({
