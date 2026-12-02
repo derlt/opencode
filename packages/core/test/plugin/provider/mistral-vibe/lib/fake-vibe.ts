@@ -60,29 +60,29 @@ lines.on("line", async (line) => {
   if (message.id === undefined) return
   const reply = (result: Reply) => write({ jsonrpc: "2.0", id: message.id, result })
   if (message.method === "initialize") return reply({ serverInfo: { version: "3.2.0" }, cliAuthMechanism: "api_key" })
-  if (message.method === "config/read")
-    return reply({
-      config: {
-        models: [
-          {
-            name: "mistral-large-4-0",
-            alias: "mistral-large-4-0",
-            displayName: "Mistral Large 4",
-            maxContextLength: 1048576,
-            thinkingLevels: ["low", "medium", "high"],
-            supportsImages: true,
-          },
-          {
-            name: "glm-5.3",
-            alias: "glm-5.3",
-            displayName: "GLM 5.3",
-            maxContextLength: 1048576,
-            thinkingLevels: [],
-            supportsImages: false,
-          },
-        ],
+  if (message.method === "config/read") {
+    const models = [
+      {
+        name: "mistral-large-4-0",
+        alias: "mistral-large-4-0",
+        displayName: "Mistral Large 4",
+        maxContextLength: 1048576,
+        thinkingLevels: ["low", "medium", "high"],
+        supportsImages: true,
       },
-    })
+      {
+        name: "glm-5.3",
+        alias: "glm-5.3",
+        displayName: "GLM 5.3",
+        maxContextLength: 1048576,
+        thinkingLevels: [],
+        supportsImages: false,
+      },
+    ]
+    // Like the real Vibe, which lists only its built-in models until it has an account's API key (recorded: 2 models
+    // without a key, 6 with one)
+    return reply({ config: { models: process.env.MISTRAL_API_KEY ? models : models.slice(0, 1) } })
+  }
   if (message.method === "session/start") {
     attached = true
     activeModel = String(message.params.model ?? "default")
