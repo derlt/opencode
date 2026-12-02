@@ -4,6 +4,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import { Effect, Option, Schema, Stream, SubscriptionRef } from "effect"
 import { Model } from "../../../model.js"
 import { Provider } from "../../../provider.js"
+import { activeCredential } from "../credential-settings.js"
 import type { VibeProbe } from "./vibe/probe.js"
 import type { VibeStatus } from "./vibe/status.js"
 
@@ -64,14 +65,20 @@ export const register = Effect.fn("VibeProvider.register")(function* (ctx: Conte
     Effect.forkScoped,
   )
 
-  // Without a saved list there is no model to pick
-  if (current.catalog.models.length === 0 && (yield* ctx.integration.connection.active(ID))) {
+  // Check on every start while connected, in the background. The saved list is only as good as the key it was probed
+  // with, and a list saved without one holds just Vibe's two built-in models.
+  if (yield* ctx.integration.connection.active(ID)) {
     yield* status.refresh().pipe(Effect.forkScoped)
   }
 })
 
-/** The API key from the connected credential, from the provider's settings. */
+/**
+ * The API key from the connected credential, else from the provider's settings. Vibe lists only its two built-in models
+ * until it has an account's key, so the probe and every session need this.
+ */
 export const apiKey = Effect.fn("VibeProvider.apiKey")(function* (ctx: Context) {
+  const { credential } = yield* activeCredential(ctx, ID)
+  if (credential?.type === "key") return credential.key
   const provider = yield* ctx.provider.get({ providerID: ID }).pipe(Effect.option)
   if (Option.isNone(provider)) return undefined
   const key = provider.value.data.settings?.apiKey
