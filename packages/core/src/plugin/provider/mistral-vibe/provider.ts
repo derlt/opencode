@@ -17,6 +17,14 @@ export const PACKAGE = "@opencode/mistral-vibe"
  */
 export const COMPACT_THRESHOLD = 5_000_000
 
+/**
+ * How long Vibe waits for the first output of a model call before it retries. opencode's own default (300 s) is for a
+ * plain request, but here a stalled call is retried by Vibe, and the stalls seen (15 to 75 s, with no link to the
+ * prompt size) cost far less when the first wait ends after a minute. A `headerTimeout` in the provider's settings
+ * replaces it.
+ */
+export const HEADER_TIMEOUT_MS = 60_000
+
 // The model list kept between starts, so opencode lists models without running Vibe
 const CatalogModel = Schema.Struct({
   id: Schema.String,
