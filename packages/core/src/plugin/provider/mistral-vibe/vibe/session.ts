@@ -14,7 +14,17 @@ import { VibeToolNames } from "../tools/names.js"
 import { VibeProcess } from "./process.js"
 import type { VibeSocket } from "./socket.js"
 
-export const IDLE_MS = 5 * 60_000
+/**
+ * How long an idle session keeps its Vibe process. A process costs about 200 MB, and starting one takes 5 to 7 seconds,
+ * so the number of live processes is what is bounded (`MAX_PROCESSES`); this only frees them after a long absence.
+ */
+export const IDLE_MS = 30 * 60_000
+/** A process that serves no session yet (started ahead of a step, or kept after a title) stops sooner. */
+export const WARM_MS = 3 * 60_000
+/** Live Vibe processes, idle ones included. The least recently used idle one stops to make room. A busy one never does. */
+export const MAX_PROCESSES = 6
+/** Warm processes kept at once: one for chat steps and one for titles and summaries. */
+const MAX_WARM = 2
 
 /**
  * Vibe saves a tool result of about 15,000 characters or more to a file and shows the model a 9,000-character excerpt
@@ -86,12 +96,35 @@ export interface Dependencies {
   readonly clientVersion: string
   readonly spawn?: VibeProcess.Spawn
   readonly idleMs?: number
+  readonly warmMs?: number
+  readonly maxProcesses?: number
+}
+
+/** What a process is started with, and so what a step must match to reuse one that is already running. */
+interface Launch {
+  readonly tools: readonly VibeSocket.Tool[]
+  readonly apiKey?: string
+  readonly timeouts?: Timeouts
+  readonly maxOutputTokens?: number
+}
+
+/** A running process that serves no session: started ahead of a step, or left by a title or summary. */
+interface Warm {
+  readonly process: VibeProcess.Interface
+  readonly key: string
+  readonly timer: ReturnType<typeof setTimeout>
 }
 
 export interface Interface {
   readonly run: (request: Request, signal: AbortSignal) => Promise<void>
   /** Runs the request in a throwaway Vibe session in its own process, then deletes the session. */
   readonly utility: (request: UtilityRequest, signal: AbortSignal) => Promise<void>
+  /**
+   * Starts a process ahead of the session's next step, with the settings of the latest step, so the step skips the 4
+   * seconds of starting it. Does nothing before a first step, when the session has a process, when one is already
+   * warm, or when the pool is full: a guess never stops a session's process.
+   */
+  readonly prewarm: (sessionID: string) => Promise<void>
   /** opencode stopped running the session: answer held calls, interrupt, start the idle timer. */
   readonly idle: (sessionID: string) => Promise<void>
   /** The opencode session was deleted. */
@@ -118,12 +151,26 @@ interface Live {
   totals: ConvertVibeStream.Totals
   watermark: number
   timer?: ReturnType<typeof setTimeout>
+  /** When the session last used its process, as a tick of `make`'s counter, so the pool stops the oldest idle one. */
+  used: number
   // One step at a time per opencode session
   queue: Promise<unknown>
 }
 
 export function make(deps: Dependencies): Interface {
   const lives = new Map<string, Live>()
+  const maxProcesses = deps.maxProcesses ?? MAX_PROCESSES
+  let ticks = 0
+  // The settings of the latest chat step, which a warm process copies
+  let latest: Launch | undefined
+  // Processes serving no session: at most one per kind (chat tools, no tools), so a title never costs a chat's warm one
+  let warm: Warm[] = []
+  // A warm process being started, so a step that arrives meanwhile waits for it instead of starting a second one
+  let warming: Promise<void> | undefined
+  let warmingKey: string | undefined
+  // Processes being started, and those running a title or summary: they count toward the pool but belong to no session
+  let starting = 0
+  let detached = 0
 
   const live = async (sessionID: string) => {
     const known = lives.get(sessionID)
@@ -138,6 +185,7 @@ export function make(deps: Dependencies): Interface {
       active: 0,
       totals: saved?.totals ?? ConvertVibeStream.EMPTY_TOTALS,
       watermark: 0,
+      used: 0,
       queue: Promise.resolve(),
     }
     // Another caller may have created it while the store was read
@@ -167,6 +215,107 @@ export function make(deps: Dependencies): Interface {
     if (current) await current.stop()
   }
 
+  const processKey = (launch: Launch) =>
+    fingerprint({ tools: launch.tools, key: launch.apiKey, timeouts: launch.timeouts })
+
+  const liveProcesses = () =>
+    [...lives.values()].filter((state) => state.process).length + warm.length + starting + detached
+
+  const dropWarm = (current: Warm) => {
+    warm = warm.filter((item) => item !== current)
+    clearTimeout(current.timer)
+    return current.process.stop().catch(() => undefined)
+  }
+
+  // A newer process of the same kind replaces the older one
+  const keepWarm = (process: VibeProcess.Interface, key: string) => {
+    warm.filter((item) => item.key === key).forEach((item) => void dropWarm(item))
+    while (warm.length >= MAX_WARM) void dropWarm(warm[0]!)
+    const timer = setTimeout(() => {
+      if (warm.includes(entry)) void dropWarm(entry)
+    }, deps.warmMs ?? WARM_MS)
+    timer.unref()
+    const entry: Warm = { process, key, timer }
+    warm.push(entry)
+    void process.exited.then(() => {
+      if (!warm.includes(entry)) return
+      clearTimeout(timer)
+      warm = warm.filter((item) => item !== entry)
+    })
+  }
+
+  // The warm process started with what the caller needs. Others stay: they serve their own kind, or the pool or their
+  // timer stops them.
+  const takeWarm = async (key: string) => {
+    if (warmingKey === key) await warming
+    const current = warm.find((item) => item.key === key)
+    if (!current) return undefined
+    warm = warm.filter((item) => item !== current)
+    clearTimeout(current.timer)
+    return current.process
+  }
+
+  // Stops idle processes, least recently used first, until there is room for one more. A session with a step queued,
+  // running or holding calls keeps its process even when that leaves the pool over its limit. The stopped session
+  // resumes in a new process at its next step.
+  const makeRoom = () => {
+    while (liveProcesses() >= maxProcesses) {
+      const spare = warm[0]
+      if (spare) {
+        void dropWarm(spare)
+        continue
+      }
+      const oldest = [...lives.values()]
+        .filter((state) => state.process && state.active === 0 && state.held.size === 0)
+        .sort((a, b) => a.used - b.used)[0]
+      if (!oldest) return
+      void stopProcess(oldest)
+    }
+  }
+
+  const spawnProcess = async (launch: Launch) => {
+    starting += 1
+    try {
+      const executable = deps.executable()
+      if (!executable) throw new Error("Vibe is not installed. Install it with `uv tool install mistral-vibe`.")
+      return await VibeProcess.start({
+        executable,
+        env: await deps.env({
+          apiKey: launch.apiKey,
+          maxOutputTokens: launch.maxOutputTokens,
+          timeouts: launch.timeouts,
+        }),
+        cwd: deps.cwd,
+        tools: launch.tools,
+        clientVersion: deps.clientVersion,
+        spawn: deps.spawn,
+      })
+    } finally {
+      starting -= 1
+    }
+  }
+
+  const prewarm = async (sessionID: string) => {
+    if (!latest) return
+    // No output limit: the latest step's is fitted to its own context, and the output limit is not part of the key, so
+    // a new session would inherit it (as small as 1,024 tokens)
+    const launch: Launch = { ...latest, maxOutputTokens: undefined }
+    const key = processKey(launch)
+    if (warming || warm.some((item) => item.key === key)) return
+    if (lives.get(sessionID)?.process) return
+    if (liveProcesses() >= maxProcesses) return
+    // A failure here is not the user's: the step that needs a process reports it
+    warmingKey = key
+    warming = spawnProcess(launch)
+      .then((process) => keepWarm(process, key))
+      .catch(() => undefined)
+      .finally(() => {
+        warming = undefined
+        warmingKey = undefined
+      })
+    await warming
+  }
+
   // Held calls nobody will answer: Vibe reads an error and ends or carries on, and the next turn starts clean.
   const releaseHeld = async (state: Live, reason: string) => {
     const calls = [...state.held.values()]
@@ -185,6 +334,7 @@ export function make(deps: Dependencies): Interface {
     const state = await live(request.sessionID)
     if (state.timer) clearTimeout(state.timer)
     state.timer = undefined
+    state.used = ++ticks
 
     const tail = analyze(request.prompt)
     const tools = request.tools.map(declare)
@@ -301,22 +451,20 @@ export function make(deps: Dependencies): Interface {
     if (finished === "turn") state.turnId = undefined
   }
 
-  // A process that is not running starts here: socket, child, handshake, then session/start or session/resume.
+  // A session without a process gets the warm one when it was started with the same tools, key and timeouts, else a
+  // new one (socket, child, handshake). Either way `session/start` or `session/resume` follows.
   const launchProcess = async (request: Request, tools: VibeSocket.Tool[], launch: string, state: Live) => {
-    const executable = deps.executable()
-    if (!executable) throw new Error("Vibe is not installed. Install it with `uv tool install mistral-vibe`.")
-    const process = await VibeProcess.start({
-      executable,
-      env: await deps.env({
-        apiKey: request.apiKey,
-        maxOutputTokens: request.maxOutputTokens,
-        timeouts: request.timeouts,
-      }),
-      cwd: deps.cwd,
+    const input: Launch = {
       tools,
-      clientVersion: deps.clientVersion,
-      spawn: deps.spawn,
-    })
+      apiKey: request.apiKey,
+      timeouts: request.timeouts,
+      maxOutputTokens: request.maxOutputTokens,
+    }
+    // A step with no tools (the step limit) says nothing about what the next one offers
+    if (tools.length > 0) latest = input
+    const reused = await takeWarm(processKey(input))
+    if (!reused) makeRoom()
+    const process = reused ?? (await spawnProcess(input))
     state.process = process
     state.launch = launch
     void process.exited.then(() => {
@@ -407,6 +555,7 @@ export function make(deps: Dependencies): Interface {
     if (!state) return
     await state.queue.catch(() => undefined)
     await releaseHeld(state, "interrupted")
+    state.used = ++ticks
     if (state.timer) clearTimeout(state.timer)
     state.timer = setTimeout(() => {
       // Never while calls are held
@@ -416,20 +565,18 @@ export function make(deps: Dependencies): Interface {
   }
 
   // A title, summary or compaction. It must not share the chat's process: a second `session/start` on one connection
-  // replaces the first session.
+  // replaces the first session. It has no tools, so it never uses a chat's process, but it can use the warm one that an
+  // earlier title or summary left (spec S34: a new `session/start` after `session/delete` takes 0.2 s).
   const utility = async (request: UtilityRequest, signal: AbortSignal) => {
-    const executable = deps.executable()
-    if (!executable) throw new Error("Vibe is not installed. Install it with `uv tool install mistral-vibe`.")
-    const process = await VibeProcess.start({
-      executable,
-      env: await deps.env({ apiKey: request.apiKey, timeouts: request.timeouts }),
-      cwd: deps.cwd,
-      tools: [],
-      clientVersion: deps.clientVersion,
-      spawn: deps.spawn,
-    })
+    const input: Launch = { tools: [], apiKey: request.apiKey, timeouts: request.timeouts }
+    const key = processKey(input)
+    const reused = await takeWarm(key)
+    if (!reused) makeRoom()
+    const process = reused ?? (await spawnProcess(input))
     let sessionId: string | undefined
     let turnId: string | undefined
+    let finished = false
+    detached += 1
     try {
       const lastIndex = request.prompt.length - 1
       const last = request.prompt[lastIndex]
@@ -470,14 +617,24 @@ export function make(deps: Dependencies): Interface {
         const turn = await process.rpc.request("turn/start", { sessionId, message: blocks })
         turnId = String((turn.turn as { id?: unknown } | undefined)?.id)
         await done.promise
+        finished = true
       } finally {
         unsubscribe()
         signal.removeEventListener("abort", interrupt)
       }
     } finally {
       // Not `session/stop` first: the process stops answering after it
-      if (sessionId) await process.rpc.request("session/delete", { sessionId }).catch(() => undefined)
-      await process.stop()
+      const deleted = sessionId
+        ? await process.rpc.request("session/delete", { sessionId }).then(
+            () => true,
+            () => false,
+          )
+        : false
+      detached -= 1
+      // A process that ended its turn and deleted its session is clean: the next title or summary starts on it
+      const clean = finished && deleted
+      if (clean) keepWarm(process, key)
+      if (!clean) await process.stop()
     }
   }
 
@@ -495,6 +652,7 @@ export function make(deps: Dependencies): Interface {
       return next
     },
     idle,
+    prewarm,
     utility,
     remove: async (sessionID) => {
       const state = lives.get(sessionID) ?? (await live(sessionID))
@@ -525,6 +683,8 @@ export function make(deps: Dependencies): Interface {
       await deps.store.remove(sessionID)
     },
     close: async () => {
+      await warming
+      await Promise.all([...warm].map(dropWarm))
       await Promise.all(
         [...lives.values()].map(async (state) =>
           releaseHeld(state, "opencode is closing").then(() => stopProcess(state)),
