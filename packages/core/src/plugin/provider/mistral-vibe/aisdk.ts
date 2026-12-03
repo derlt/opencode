@@ -19,16 +19,23 @@ export const register = Effect.fn("VibeAISDK.register")(function* (ctx: Context,
           run: (request, signal) => sessions.run(request, signal),
           utility: (request, signal) => sessions.utility(request, signal),
         }
-        // Vibe makes its own requests, so opencode's fetch timeouts never apply: they are handed to Vibe instead
-        const timeouts = Provider.timeouts(evt.options)
+        const timeouts = requestTimeouts(evt.options)
         evt.sdk = {
           languageModel: (modelID: string) =>
-            new MistralVibeLanguageModel.Model(modelID, dependencies, key, {
-              headerMs: timeouts.headerTimeout,
-              chunkMs: timeouts.chunkTimeout,
-            }),
+            new MistralVibeLanguageModel.Model(modelID, dependencies, key, timeouts),
         }
       }),
     { providerID: VibeProvider.ID },
   )
 })
+
+/**
+ * Vibe makes its own requests, so opencode's fetch timeouts never apply: they are handed to Vibe instead. The header
+ * timeout has its own default here, because Vibe retries a call that stalls.
+ */
+export function requestTimeouts(options: Readonly<Record<string, unknown>>): VibeSessions.Timeouts {
+  return {
+    headerMs: Provider.timeout(options.headerTimeout) ?? VibeProvider.HEADER_TIMEOUT_MS,
+    chunkMs: Provider.timeouts(options).chunkTimeout,
+  }
+}

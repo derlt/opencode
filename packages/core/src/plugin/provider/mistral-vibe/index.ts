@@ -83,6 +83,8 @@ export const make = (
         cwd: ctx.location.directory,
         clientVersion: app.version,
         spawn: options.spawn,
+        idleMs: minutes(process.env.OPENCODE_VIBE_IDLE_MINUTES),
+        maxProcesses: positive(process.env.OPENCODE_VIBE_MAX_PROCESSES),
         store: {
           get: async (sessionID) =>
             Option.getOrUndefined(Schema.decodeUnknownOption(Saved)(await run(ctx.storage.get(savedKey(sessionID))))),
@@ -120,15 +122,25 @@ export const make = (
             "session.execution.failed",
             "session.execution.interrupted",
             "session.deleted",
+            "session.created",
+            "session.model.selected",
           ],
         })
         .pipe(
           Stream.runForEach((event) =>
-            Effect.promise(() =>
-              event.type === "session.deleted"
-                ? sessions.remove(event.data.sessionID)
-                : sessions.idle(event.data.sessionID),
-            ),
+            Effect.promise(async () => {
+              if (event.type === "session.deleted") return sessions.remove(event.data.sessionID)
+              if (event.type === "session.created" || event.type === "session.model.selected") {
+                // A session that picks a Vibe model will probably send a message next: start its process now. Not
+                // awaited (starting takes seconds and other sessions' events wait behind this one), and not for a
+                // subagent, whose tools are not the chat's.
+                const child = event.type === "session.created" && event.data.parentID !== undefined
+                if (!child && event.data.model?.providerID === VibeProvider.ID)
+                  void sessions.prewarm(event.data.sessionID).catch(() => undefined)
+                return
+              }
+              return sessions.idle(event.data.sessionID)
+            }),
           ),
           Effect.forkScoped({ startImmediately: true }),
         )
@@ -145,6 +157,17 @@ const NO_TIMEOUT_SECONDS = 86_400
 function seconds(ms: number | false | undefined) {
   if (ms === undefined) return undefined
   return ms === false ? NO_TIMEOUT_SECONDS : Math.ceil(ms / 1000)
+}
+
+// `OPENCODE_VIBE_MAX_PROCESSES` and `OPENCODE_VIBE_IDLE_MINUTES`: a missing or invalid value keeps the default
+function positive(value: string | undefined) {
+  const parsed = Number(value)
+  return value !== undefined && Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
+}
+
+function minutes(value: string | undefined) {
+  const parsed = positive(value)
+  return parsed === undefined ? undefined : parsed * 60_000
 }
 
 export const MistralVibePlugin = make()
