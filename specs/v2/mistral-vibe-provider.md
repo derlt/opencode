@@ -519,6 +519,7 @@ The agent socket is hidden and "may change or go away without notice" **[verifie
 - The catalog stores Vibe's `name` next to the alias (`vibeName`), and the `VIBE_MODELS` entry uses it. `name` and alias can differ (`mistral-vibe-cli-latest` and `mistral-medium-3.5` in the spike data). Whether a partial `VIBE_MODELS` entry keeps a model's thinking levels, image flag and prices was only tested for Large 4. **[untested]** for Medium 3.5; check it.
 - Refresh on `/connect`, on login change, and when a new process starts.
 - Never call `config/model/write`; always pass `sessionOnly: true`.
+- **The thinking level comes from the catalog, and the provider sends none unless a variant is picked.** Every `config/models` entry carries an explicit `thinking` (observed `high` for all six on 3.2.0), so a session started with just a model runs at that level. Vibe 3.2.1 changed what an *omitted* level means for a narrowed set (`thinkingLevels` such as off/high or low/high/max): it now starts on `high` where 3.2.0 started on the lowest. That change does not reach these models, because their level is set. Measured on 3.2.0 through `config/effective/read`: model only → `high`, model with `reasoningEffort: "low"` → `low`, with `high` → `high`; the canary asserts the same on 3.2.1. If a future catalog drops `thinking`, the narrowed default is still `high`, so only a catalog default of another level would change behaviour, and the canary's `the catalog's thinking level survives session/start` check would fail first.
 
 ## Titles, Summaries and Compactions
 
