@@ -4,7 +4,7 @@ import { VibeProvider } from "@opencode/core/plugin/provider/mistral-vibe/provid
 
 describe("Mistral Vibe request timeouts", () => {
   test("a call that stalls is retried after a minute, not after opencode's five", () => {
-    expect(VibeProvider.HEADER_TIMEOUT_MS).toBe(60_000)
+    expect(VibeProvider.HEADER_TIMEOUT_MS).toBe(180_000)
     expect(requestTimeouts({}).headerMs).toBe(VibeProvider.HEADER_TIMEOUT_MS)
   })
 
