@@ -1,0 +1,42 @@
+{
+  "$comment": "The Vibe surface this provider depends on. Read by scripts/vibe-check.sh and asserted by contract.test.ts. Bump testedMax only after the canary passes for that release.",
+  "min": "3.2.0",
+  "testedMax": "3.2.0",
+  "protocolVersion": 2,
+  "fixtureTag": "v3.2.0",
+  "releaseUrl": "https://github.com/mistralai/mistral-vibe",
+  "watch": {
+    "wire": [
+      "vibe/app_server/_agent_socket.py",
+      "vibe/app_server/stdio.py",
+      "vibe/app_server/protocol.py"
+    ],
+    "tools": [
+      "vibe/core/tools/permissions.py",
+      "vibe/app_server/smart_approve",
+      "harness/core/src/core/tools/resolved"
+    ],
+    "config": [
+      "vibe/core/config/_setting_keys.py",
+      "vibe/core/config/vibe_schema.py",
+      "vibe/core/config/_catalog_filter.py"
+    ],
+    "models": ["vibe/core/config/models.py"]
+  },
+  "methods": [
+    "agent/initialize",
+    "initialize",
+    "initialized",
+    "config/read",
+    "config/effective/read",
+    "session/start",
+    "session/resume",
+    "session/delete",
+    "session/context/inject",
+    "session/rewind",
+    "storage/sessions/delete",
+    "turn/start",
+    "turn/steer",
+    "turn/interrupt"
+  ]
+}
