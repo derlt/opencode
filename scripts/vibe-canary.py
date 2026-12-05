@@ -191,6 +191,7 @@ async def run(args, results):
     err_task = asyncio.create_task(read_stderr())
 
     sid = None
+    chosen = None
     try:
         try:
             hello = await client.call("initialize", {
@@ -223,6 +224,16 @@ async def run(args, results):
             listed = models if isinstance(models, list) else list(models or {})
             ok = isinstance(models, (list, dict)) and len(listed) > 0
             record("config/read", ok, f"{len(listed)} models" + ("" if key and not args.no_key else ", no API key"))
+            # The provider picks a model and sends no thinking level unless a variant is picked, so the catalog's
+            # own `thinking` must survive session/start. Vibe 3.2.1 changed the default for a narrowed level set
+            # with no explicit level; this check catches a release letting that default override the catalog.
+            for model in listed:
+                if not isinstance(model, dict):
+                    continue
+                alias, thinking = model.get("alias"), model.get("thinking")
+                if isinstance(alias, str) and isinstance(thinking, str):
+                    chosen = (alias, thinking)
+                    break
         except Exception as e:
             record("config/read", False, str(e))
 
@@ -231,6 +242,8 @@ async def run(args, results):
                 "agentConfig": {"cwd": str(cwd), "systemPrompt": "canary",
                                 "approvalPolicy": "auto-approve",
                                 "disabledTools": ["re:.*"], "headless": True},
+                # Exactly what the provider sends: the model, and no reasoningEffort unless a variant is picked.
+                **({"model": chosen[0]} if chosen else {}),
                 "sessionOnly": True}, timeout=max(args.timeout, 45))
             state = started.get("state") or {}
             sid = (state.get("session") or {}).get("id") or state.get("sessionId")
@@ -240,6 +253,18 @@ async def run(args, results):
             record("session/context/inject", False, "skipped")
             record("session/delete", False, "skipped")
             return
+
+        if chosen:
+            try:
+                effective = await client.call("config/effective/read", {"sessionId": sid}, timeout=args.timeout)
+                row = ((effective.get("config") or effective).get("models") or {}).get(chosen[0]) or {}
+                record("the catalog's thinking level survives session/start", row.get("thinking") == chosen[1],
+                       f"{chosen[0]} catalog {chosen[1]}, session {row.get('thinking')}")
+            except Exception as e:
+                record("the catalog's thinking level survives session/start", False, str(e))
+        else:
+            results.append({"name": "the catalog's thinking level survives session/start", "ok": True,
+                            "detail": "skipped (no model with a thinking level)", "advisory": True})
 
         try:
             await client.call("session/context/inject", {
