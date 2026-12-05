@@ -36,7 +36,7 @@ export const MAX_RESULT_CHARS = 12_000
 const KEEP_HEAD = 8_000
 const KEEP_TAIL = 3_000
 const INTERRUPT_WAIT_MS = 10_000
-const CONTINUE: readonly Block[] = [{ type: "text", text: "Continue the task from the tool results above." }]
+const CONTINUE: readonly Block[] = [{ type: "text", text: "Continue the task from where the conversation above left off." }]
 
 /** opencode's request timeouts in milliseconds, or `false` for none. Vibe has no way to switch a timeout off. */
 export interface Timeouts {
@@ -363,9 +363,9 @@ export function make(deps: Dependencies): Interface {
     const sessionId = state.vibeSessionId
 
     // Tool results with no held call to answer: the process died, opencode restarted or the held calls were released.
-    // Vibe's call is gone for good, so the results go in a new Vibe session as part of the history.
+    // Vibe's call is gone for good, so the results go in a new Vibe session as part of the history. With no results
+    // either (a restart's recovery, a retry after a failed step), the history alone goes in and the step continues it.
     const orphaned = !continuing && tail.user === undefined
-    if (orphaned && tail.results.length === 0) throw new Error("Mistral Vibe needs a user message to answer")
     if (!continuing) {
       const behind = orphaned || state.compacted === true || state.userSeen !== tail.userCount - 1
       // A new process has no session attached yet, so it resumes the saved one even when nothing else changed
