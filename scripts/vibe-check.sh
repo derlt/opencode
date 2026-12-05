@@ -66,6 +66,10 @@ git -C "$VIBE_SRC" remote get-url origin 2>/dev/null | grep -q mistral-vibe \
 FROM_TAG="v$TESTED"
 git -C "$VIBE_SRC" fetch --quiet --tags --force origin "+refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null \
   || die "could not fetch $TAG"
+# With --force on the release we already marked tested, diff against the one before it.
+if [ "$FROM_TAG" = "$TAG" ]; then
+  FROM_TAG=$(git -C "$VIBE_SRC" describe --tags --abbrev=0 "$TAG^" 2>/dev/null || echo "$TAG")
+fi
 if ! git -C "$VIBE_SRC" rev-parse -q --verify "refs/tags/$FROM_TAG" >/dev/null; then
   FROM_TAG=$(git -C "$VIBE_SRC" describe --tags --abbrev=0 "$TAG^" 2>/dev/null || echo "$TAG")
   say "note: $FROM_TAG is not in the clone; diffing from $FROM_TAG"
@@ -99,6 +103,23 @@ lane() { # lane <name> <filter-regex>
 
 M='session/|turn/|config/|agent/initialize|protocolVersion|toolTimeout|clientInfo|ContentBlock'
 lane wire "($M)"
+
+# What the release adds that we could use, kept separate from what could break us:
+# new server methods, new protocol classes, and new or retired settings keys.
+{
+  echo "# new server methods — $TAG"
+  git -C "$VIBE_SRC" diff -U0 "$FROM_TAG".."$TAG" -- vibe/app_server/protocol.py 2>/dev/null \
+    | grep -E '^\+ *"[a-z]+/[a-zA-Z0-9/_]+",' | sed 's/^+ *//' | sort -u
+  echo
+  echo "# new protocol classes — $TAG"
+  git -C "$VIBE_SRC" diff -U0 "$FROM_TAG".."$TAG" -- vibe/app_server/protocol.py 2>/dev/null \
+    | grep -E '^\+class [A-Z][A-Za-z0-9]+' | sed 's/^+class //; s/(.*//' | sort -u
+  echo
+  echo "# settings keys added or retired — $TAG"
+  git -C "$VIBE_SRC" diff -U0 "$FROM_TAG".."$TAG" -- vibe/core/config/_setting_keys.py vibe/core/config/vibe_schema.py 2>/dev/null \
+    | grep -E '^[+-] *"[a-z][a-z0-9_]+":' | sort -u | head -80
+} > "$OUT/surface.txt" 2>/dev/null
+printf '  %-8s %s lines\n' surface "$(wc -l < "$OUT/surface.txt")"
 lane tools "built-in|reserved|denied|approval"
 lane config "VIBE_|setting|env"
 lane models "thinking|context|compact|price|model"
