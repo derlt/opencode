@@ -26,6 +26,10 @@ concurrency:
 env:
   UPSTREAM_URL: https://github.com/anomalyco/opencode.git
   FEATURE_BRANCH: mistral-vibe
+  # The feature branch was cut from the v2.4.5 release commit. Only commits after it are the Vibe series; it is
+  # replayed onto each release tag so the result is the tag plus those commits, with no merge commit and no
+  # version-bump conflicts.
+  SERIES_BASE: 891bb1ba27226896e237752663fa4d9e5067ed1d
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
 
@@ -64,7 +68,7 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Merge the branch into the tag
+      - name: Apply the Vibe commits onto the tag
         id: merge
         if: steps.plan.outputs.skip != 'true'
         env:
@@ -74,7 +78,7 @@ jobs:
           git config user.email "fork-sync@users.noreply.github.com"
           git fetch upstream "refs/tags/$TAG:refs/tags/upstream-$TAG" --no-tags
           git checkout -b integration "upstream-$TAG"
-          if ! git merge --no-ff --no-edit "origin/$FEATURE_BRANCH"; then
+          if ! git cherry-pick "$SERIES_BASE..origin/$FEATURE_BRANCH"; then
             git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
             echo "conflict=true" >> "$GITHUB_OUTPUT"
             exit 1
@@ -85,18 +89,12 @@ jobs:
         env:
           TAG: ${{ steps.plan.outputs.tag }}
         run: |
-          title="Merging $FEATURE_BRANCH into $TAG conflicts"
-          if [ -z "$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')" ]; then
-            {
-              echo "The scheduled sync could not merge \`$FEATURE_BRANCH\` into upstream \`$TAG\`."
-              echo
-              echo "Conflicting files:"
-              sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt"
-              echo
-              echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            } > "$RUNNER_TEMP/body.md"
-            gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md"
-          fi
+          # Issues are disabled on this fork, so the report goes to the run summary (and the failed-run email).
+          {
+            echo "### Applying \`$FEATURE_BRANCH\` onto upstream \`$TAG\` conflicts"
+            echo
+            sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Setup Bun
         if: steps.plan.outputs.skip != 'true'
