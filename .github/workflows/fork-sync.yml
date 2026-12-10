@@ -88,13 +88,34 @@ jobs:
         if: failure() && steps.merge.outputs.conflict == 'true'
         env:
           TAG: ${{ steps.plan.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          # Issues are disabled on this fork, so the report goes to the run summary (and the failed-run email).
+          # One open issue per tag: the schedule reruns every 6 hours, and a repeat run must not add a duplicate.
+          title="fork-sync: $FEATURE_BRANCH conflicts with upstream $TAG"
           {
-            echo "### Applying \`$FEATURE_BRANCH\` onto upstream \`$TAG\` conflicts"
+            echo "Replaying \`$FEATURE_BRANCH\` onto upstream \`$TAG\` stopped on a conflict."
             echo
+            echo "Conflicting files:"
             sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt"
+            echo
+            echo "Failing commit: $(git rev-parse --short CHERRY_PICK_HEAD 2>/dev/null) $(git log -1 --format=%s CHERRY_PICK_HEAD 2>/dev/null)"
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            echo "Fix: edit that commit on \`$FEATURE_BRANCH\` (interactive rebase on \`$SERIES_BASE\`) so it no longer collides, force-push, then rerun fork-sync. This issue closes itself when \`$TAG\` builds."
+          } > "$RUNNER_TEMP/issue.md"
+          {
+            echo "### $title"
+            echo
+            cat "$RUNNER_TEMP/issue.md"
           } >> "$GITHUB_STEP_SUMMARY"
+          existing=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -z "$existing" ]; then
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            echo "issue #$existing is already open"
+          fi
 
       - name: Setup Bun
         if: steps.plan.outputs.skip != 'true'
@@ -138,3 +159,14 @@ jobs:
             --target "$feature_sha" \
             --title "$RELEASE" \
             --notes "Upstream $TAG with \`$FEATURE_BRANCH\` ($feature_sha) merged in. Linux x64 CLI only. The Vibe provider is behind the \`mistral_vibe\` flag; enable it with OPENCODE_FLAGS=mistral_vibe."
+
+      - name: Close conflict issues for this tag
+        if: success()
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          title="fork-sync: $FEATURE_BRANCH conflicts with upstream $TAG"
+          for n in $(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number"); do
+            gh issue close "$n" --comment "Built $TAG in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          done
