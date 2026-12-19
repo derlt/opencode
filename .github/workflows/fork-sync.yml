@@ -134,7 +134,11 @@ jobs:
           OPENCODE_CHANNEL: vibe
         run: |
           export OPENCODE_VERSION="${TAG#v}"
-          bun run script/build.ts --single
+          # Upstream's CLI embeds a Wasm web bundle (`packages/desktop/apps/web`) that
+          # only its Rust/wasm-bindgen `build-web` job can make, and `script/build.ts`
+          # fails without one. This fork ships headless: no browser UI, which the CLI
+          # can still get back at runtime by pointing OPENCODE_WEB_DIR at a bundle.
+          bun run script/build.ts --single --skip-web-ui
           ls dist
           dist/cli-linux-x64/bin/opencode --version
 
@@ -158,7 +162,7 @@ jobs:
             "$RUNNER_TEMP/opencode-vibe-linux-x64.tar.gz.sha256" \
             --target "$feature_sha" \
             --title "$RELEASE" \
-            --notes "Upstream $TAG with \`$FEATURE_BRANCH\` ($feature_sha) merged in. Linux x64 CLI only. The Vibe provider is behind the \`mistral_vibe\` flag; enable it with OPENCODE_FLAGS=mistral_vibe."
+            --notes "Upstream $TAG with \`$FEATURE_BRANCH\` ($feature_sha) merged in. Linux x64 CLI only, built headless (no embedded web UI; set OPENCODE_WEB_DIR at runtime to serve one). The Vibe provider is behind the \`mistral_vibe\` flag; enable it with OPENCODE_FLAGS=mistral_vibe."
 
       - name: Close conflict issues for this tag
         if: success()
