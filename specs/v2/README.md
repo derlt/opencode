@@ -40,3 +40,11 @@ Generated clients follow the assembled public `HttpApi`. GitHub issues own activ
 | [Catalog/config/plugin lifecycle](./catalog-config-plugin-lifecycle.md) | Preserve the option comparison that led to replayable Location-scoped catalog transforms. |
 
 Do not add implementation checklists here. Put actionable work in GitHub issues and package-specific contributor guidance next to the code it governs.
+
+## Fork Additions
+
+| Document                                            | Status | Job                                                                                              |
+| --------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------ |
+| [Mistral Vibe provider](./mistral-vibe-provider.md) | Draft  | Record the design decisions behind the Mistral Vibe provider and the Vibe surface it depends on. |
+
+This fork keeps its own row here rather than in the tables above: upstream rewrites those tables, so a fork-only row inside them collides on every `fork-sync` replay.
