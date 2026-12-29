@@ -1,0 +1,51 @@
+name: fork-approve
+
+# Accepts a rebase that fork-sync proposed: moves `mistral-vibe` and the series base together, then builds it.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "The vibe-fix/<tag>-<sha> branch to accept"
+        required: true
+
+permissions: {}
+
+env:
+  UPSTREAM_URL: https://github.com/anomalyco/opencode.git
+  FEATURE_BRANCH: mistral-vibe
+  BASE_TAG: series-base
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  approve:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out the feature branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.FEATURE_BRANCH }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+
+      - name: Move the branch and the series base, then build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          [[ "$BRANCH" =~ ^vibe-fix/(v[0-9]+\.[0-9]+\.[0-9]+)-([0-9a-f]{7})$ ]] || { echo "not a fix branch"; exit 1; }
+          tag="${BASH_REMATCH[1]}" from="${BASH_REMATCH[2]}"
+          old=$(git rev-parse HEAD)
+          [ "${old:0:7}" = "$from" ] || { echo "$FEATURE_BRANCH moved since this fix was made"; exit 1; }
+          git fetch "$UPSTREAM_URL" "refs/tags/$tag:refs/tags/upstream-$tag" --no-tags
+          git fetch origin "$BRANCH"
+          new=$(git rev-parse FETCH_HEAD)
+          git merge-base --is-ancestor "upstream-$tag" "$new"
+          git push --atomic \
+            --force-with-lease="$FEATURE_BRANCH:$old" \
+            --force-with-lease="refs/tags/$BASE_TAG:$(git rev-parse "refs/tags/$BASE_TAG")" \
+            origin "$new:refs/heads/$FEATURE_BRANCH" "$(git rev-parse "upstream-$tag^{commit}"):refs/tags/$BASE_TAG"
+          git push origin ":refs/heads/$BRANCH"
+          gh workflow run fork-sync --ref "$GITHUB_REF_NAME" -f tag="$tag"

@@ -2,6 +2,9 @@ name: fork-sync
 
 # Builds the `mistral-vibe` branch on top of the newest upstream release tag and publishes the CLI as a release of
 # this fork. Lives on the fork's default branch (`fork-ci`) because GitHub only runs schedules from there.
+#
+# When the replay conflicts, an agent rebases the series in a job that holds no write credential. A second job pushes
+# the result to `vibe-fix/<tag>-<feature sha>` and nothing is released until `fork-approve` is run for that branch.
 on:
   schedule:
     - cron: "23 */6 * * *"
@@ -11,32 +14,40 @@ on:
         description: "Upstream tag to build (default: newest vX.Y.Z)"
         required: false
       force:
-        description: "Build even if this tag and branch head already have a release"
+        description: "Build even if already released, and retry a conflict the agent gave up on"
         type: boolean
         default: false
 
-permissions:
-  contents: write
-  issues: write
-
 concurrency:
-  group: fork-sync
+  group: fork-sync-${{ github.ref }}
   cancel-in-progress: false
+
+permissions: {}
 
 env:
   UPSTREAM_URL: https://github.com/anomalyco/opencode.git
   FEATURE_BRANCH: mistral-vibe
-  # The feature branch was last rebased onto the v2.7.0 release commit. Only commits after it are the Vibe series; it is
-  # replayed onto each release tag so the result is the tag plus those commits, with no merge commit and no
-  # version-bump conflicts.
-  SERIES_BASE: 0bca64a044e2313bc4120aabb9b7eef995dcee1c
-  GH_TOKEN: ${{ github.token }}
+  # A tag in this fork on the upstream release commit the feature branch was last rebased onto. Only commits after it
+  # are the Vibe series; it is replayed onto each release tag, so there is no merge commit and no version-bump
+  # conflict. It moves together with the branch.
+  BASE_TAG: series-base
   GH_REPO: ${{ github.repository }}
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      conflict: ${{ steps.merge.outputs.conflict }}
+      tag: ${{ steps.plan.outputs.tag }}
+      base: ${{ steps.plan.outputs.base }}
+      feature: ${{ steps.plan.outputs.feature }}
+      issue: ${{ steps.report.outputs.issue }}
     steps:
       - name: Check out the feature branch
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -57,10 +68,12 @@ jobs:
               | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
           fi
           [ -n "$tag" ] || { echo "no upstream release tag found"; exit 1; }
-          feature_sha=$(git rev-parse --short=7 HEAD)
-          release="${tag}-vibe.${feature_sha}"
+          feature=$(git rev-parse HEAD)
+          release="${tag}-vibe.${feature:0:7}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "feature=$feature" >> "$GITHUB_OUTPUT"
+          echo "base=$(git rev-parse "refs/tags/$BASE_TAG^{commit}")" >> "$GITHUB_OUTPUT"
           if [ "$FORCE" != "true" ] && gh release view "$release" >/dev/null 2>&1; then
             echo "$release already published; nothing to do"
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -73,21 +86,24 @@ jobs:
         if: steps.plan.outputs.skip != 'true'
         env:
           TAG: ${{ steps.plan.outputs.tag }}
+          BASE: ${{ steps.plan.outputs.base }}
         run: |
           git config user.name "fork-sync"
           git config user.email "fork-sync@users.noreply.github.com"
           git fetch upstream "refs/tags/$TAG:refs/tags/upstream-$TAG" --no-tags
           git checkout -b integration "upstream-$TAG"
-          if ! git cherry-pick "$SERIES_BASE..origin/$FEATURE_BRANCH"; then
+          if ! git cherry-pick "$BASE..origin/$FEATURE_BRANCH"; then
             git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
             echo "conflict=true" >> "$GITHUB_OUTPUT"
             exit 1
           fi
 
       - name: Report a conflict
+        id: report
         if: failure() && steps.merge.outputs.conflict == 'true'
         env:
           TAG: ${{ steps.plan.outputs.tag }}
+          BASE: ${{ steps.plan.outputs.base }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           # One open issue per tag: the schedule reruns every 6 hours, and a repeat run must not add a duplicate.
@@ -102,7 +118,9 @@ jobs:
             echo
             echo "Run: $RUN_URL"
             echo
-            echo "Fix: edit that commit on \`$FEATURE_BRANCH\` (interactive rebase on \`$SERIES_BASE\`) so it no longer collides, force-push, then rerun fork-sync. This issue closes itself when \`$TAG\` builds."
+            echo "An agent now tries to resolve it and posts its result here for approval."
+            echo
+            echo "By hand: \`git rebase --onto $TAG $BASE $FEATURE_BRANCH\`, then force-push the branch and move the \`$BASE_TAG\` tag to \`$TAG\` with \`git push --atomic\`. This issue closes itself when \`$TAG\` builds."
           } > "$RUNNER_TEMP/issue.md"
           {
             echo "### $title"
@@ -112,10 +130,11 @@ jobs:
           existing=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
             --jq "[.[] | select(.title == \"$title\")][0].number // empty")
           if [ -z "$existing" ]; then
-            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+            existing=$(gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md" | grep -oE '[0-9]+$')
           else
             echo "issue #$existing is already open"
           fi
+          echo "issue=$existing" >> "$GITHUB_OUTPUT"
 
       - name: Setup Bun
         if: steps.plan.outputs.skip != 'true'
@@ -174,3 +193,169 @@ jobs:
             --jq ".[] | select(.title == \"$title\") | .number"); do
             gh issue close "$n" --comment "Built $TAG in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
           done
+
+  # Runs upstream's code and an agent, so it only ever gets a read token and no secret.
+  resolve:
+    needs: build
+    if: failure() && needs.build.outputs.conflict == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+      BASE: ${{ needs.build.outputs.base }}
+      FEATURE: ${{ needs.build.outputs.feature }}
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Skip if already proposed or given up
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ needs.build.outputs.issue }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          skip=false
+          if [ "$FORCE" != "true" ]; then
+            branch="vibe-fix/$TAG-${FEATURE:0:7}"
+            [ -z "$(git ls-remote "$GITHUB_SERVER_URL/$GH_REPO" "refs/heads/$branch")" ] || skip=true
+            gh issue view "$ISSUE" --json comments --jq '.comments[].body' \
+              | grep -qF "<!-- gave-up ${FEATURE:0:7} -->" && skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the feature branch
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.build.outputs.feature }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Bun
+        if: steps.check.outputs.skip != 'true'
+        uses: ./.github/actions/setup-bun
+
+      - name: Download the agent (this fork's latest release)
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/agent" && cd "$RUNNER_TEMP/agent"
+          gh release download --pattern 'opencode-vibe-linux-x64.tar.gz*'
+          sha256sum -c opencode-vibe-linux-x64.tar.gz.sha256
+          tar -xzf opencode-vibe-linux-x64.tar.gz
+
+      - name: Let the agent rebase the series
+        if: steps.check.outputs.skip != 'true'
+        timeout-minutes: 40
+        env:
+          # A model OpenCode Zen serves without a key. Set the repository variable FIX_MODEL to use another.
+          MODEL: ${{ vars.FIX_MODEL || 'opencode/deepseek-v4.1-flash-free' }}
+        run: |
+          git config user.name "fork-sync"
+          git config user.email "fork-sync@users.noreply.github.com"
+          git fetch "$UPSTREAM_URL" "refs/tags/$TAG:refs/tags/upstream-$TAG" --no-tags
+          git rebase --onto "upstream-$TAG" "$BASE" "$FEATURE" && exit 0
+          "$RUNNER_TEMP/agent/bin/opencode" run --standalone --auto -m "$MODEL" "A git rebase of this fork's feature commits (the Mistral Vibe provider) onto upstream release $TAG is stopped on a conflict in this repository. Finish it.
+          Rules:
+          - For each conflict keep upstream's side and re-apply only what the feature commit itself adds (see git show REBASE_HEAD). Never revert upstream changes or restore code upstream removed.
+          - Continue with GIT_EDITOR=true git rebase --continue until all commits are applied. Never skip, drop, squash or reword a commit.
+          - Then run bun install --frozen-lockfile, bun run check, and in packages/core: bun test test/plugin/provider/mistral-vibe --timeout 30000. If something fails because upstream changed an API, fix the feature code in the commit that introduced it (git commit --fixup, then GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash upstream-$TAG).
+          - Do not weaken tests, checks or scripts to make them pass. Do not push. If you cannot finish correctly, say why and stop."
+
+      # The agent's own report is not trusted: check the result again here.
+      - name: Verify the result
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          [ ! -d "$(git rev-parse --git-path rebase-merge)" ] || { echo "rebase not finished"; exit 1; }
+          [ -z "$(git status --porcelain --untracked-files=no)" ] || { git status; echo "uncommitted changes"; exit 1; }
+          git merge-base --is-ancestor "upstream-$TAG" HEAD
+          diff <(git log --reverse --format=%s "$BASE..$FEATURE") <(git log --reverse --format=%s "upstream-$TAG..HEAD")
+          if git diff --name-only "upstream-$TAG..HEAD" -z | xargs -0 -r grep -nE '^(<<<<<<<|>>>>>>>) ' --; then
+            echo "conflict markers left"; exit 1
+          fi
+          bun install --frozen-lockfile
+          bun run check
+          (cd packages/core && bun test test/plugin/provider/mistral-vibe --timeout 30000)
+          git bundle create "$RUNNER_TEMP/fix.bundle" "upstream-$TAG..HEAD"
+
+      - name: Hand the commits to the next job
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fix
+          path: ${{ runner.temp }}/fix.bundle
+
+  # Holds the push key and runs nothing from the repository.
+  propose:
+    needs: [build, resolve]
+    if: "!cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.skip != 'true'"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.build.outputs.tag }}
+      BASE: ${{ needs.build.outputs.base }}
+      FEATURE: ${{ needs.build.outputs.feature }}
+      ISSUE: ${{ needs.build.outputs.issue }}
+    steps:
+      - name: Check out the feature branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.build.outputs.feature }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+
+      - name: Fetch the agent's commits
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fix
+          path: ${{ runner.temp }}
+
+      - name: Push them to a side branch and ask for approval
+        run: |
+          git fetch "$UPSTREAM_URL" "refs/tags/$TAG:refs/tags/upstream-$TAG" --no-tags
+          git fetch "$RUNNER_TEMP/fix.bundle" HEAD
+          branch="vibe-fix/$TAG-${FEATURE:0:7}"
+          git push --force origin "FETCH_HEAD:refs/heads/$branch"
+          {
+            echo "The agent rebased the series onto \`$TAG\`; typecheck and Vibe tests pass. **Nothing is released yet.**"
+            echo
+            echo "[Full diff against $TAG]($GITHUB_SERVER_URL/$GH_REPO/compare/$(git rev-parse "upstream-$TAG^{commit}")...$branch)"
+            echo
+            echo "To approve, run [fork-approve]($GITHUB_SERVER_URL/$GH_REPO/actions/workflows/fork-approve.yml) with branch \`$branch\`, or:"
+            echo
+            echo '```bash'
+            echo "gh workflow run fork-approve -R $GH_REPO -f branch=$branch"
+            echo '```'
+            echo
+            echo "<details><summary>What changed in each commit (git range-diff)</summary>"
+            echo
+            echo '~~~~diff'
+            git range-diff "$BASE..$FEATURE" "upstream-$TAG..FETCH_HEAD" | head -c 50000
+            echo
+            echo '~~~~'
+            echo "</details>"
+          } > "$RUNNER_TEMP/comment.md"
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/comment.md"
+
+  give-up:
+    needs: [build, resolve, propose]
+    if: "!cancelled() && (needs.resolve.result == 'failure' || needs.propose.result == 'failure')"
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Say so on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ needs.build.outputs.issue }}
+          FEATURE: ${{ needs.build.outputs.feature }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue comment "$ISSUE" --body "The agent could not produce a working rebase: $RUN_URL. Fix it by hand, or rerun fork-sync with \`force\` to try again. <!-- gave-up ${FEATURE:0:7} -->"
