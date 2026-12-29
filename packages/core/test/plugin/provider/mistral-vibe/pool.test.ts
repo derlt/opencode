@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
+import { mkdtemp } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type {
   LanguageModelV3FunctionTool,
   LanguageModelV3Message,
@@ -37,6 +40,8 @@ const answered: LanguageModelV3Prompt = [
   },
 ]
 
+const said = (text: string): LanguageModelV3Message => ({ role: "assistant", content: [{ type: "text", text }] })
+
 function request(sessionID: string, prompt: LanguageModelV3Prompt, tools = [lookup]) {
   const parts: LanguageModelV3StreamPart[] = []
   return {
@@ -51,13 +56,15 @@ function pool(
     maxProcesses?: number
     warmMs?: number
     env?: (input: { readonly maxOutputTokens?: number }) => Promise<Record<string, string>>
+    extra?: Record<string, string>
+    shared?: VibeSessions.Shared
   } = {},
 ) {
   const children: ChildProcess[] = []
   const saved = new Map<string, VibeSessions.Saved>()
   const manager = VibeSessions.make({
     executable: () => process.execPath,
-    env: async () => ({ ...process.env, FAKE_VIBE_MODE: "ok" }) as Record<string, string>,
+    env: async () => ({ ...process.env, FAKE_VIBE_MODE: "ok", ...options.extra }) as Record<string, string>,
     cwd: process.cwd(),
     clientVersion: "test",
     ...options,
@@ -78,7 +85,7 @@ function pool(
   })
   const running = (child: ChildProcess | undefined) =>
     child !== undefined && child.exitCode === null && child.signalCode === null
-  return { manager, children, running, alive: () => children.filter(running).length }
+  return { manager, children, saved, running, alive: () => children.filter(running).length }
 }
 
 async function until(done: () => boolean, ms = 5_000) {
@@ -92,8 +99,8 @@ describe("Vibe process pool", () => {
     const { manager, children } = pool()
     try {
       // The settings of a first step are what a warm process copies
+      // It holds a call, so its process is not free for others
       await manager.run(request("ses_a", asked).value, signal())
-      await manager.idle("ses_a")
       expect(children).toHaveLength(1)
 
       await manager.prewarm("ses_b")
@@ -137,7 +144,6 @@ describe("Vibe process pool", () => {
     const roomy = pool()
     try {
       await roomy.manager.run(request("ses_a", asked).value, signal())
-      await roomy.manager.idle("ses_a")
       await Promise.all([roomy.manager.prewarm("ses_b"), roomy.manager.prewarm("ses_c")])
       expect(roomy.children).toHaveLength(2)
     } finally {
@@ -149,7 +155,6 @@ describe("Vibe process pool", () => {
     const { manager, children, running } = pool({ warmMs: 300 })
     try {
       await manager.run(request("ses_a", asked).value, signal())
-      await manager.idle("ses_a")
       await manager.prewarm("ses_b")
       expect(children).toHaveLength(2)
 
@@ -167,43 +172,141 @@ describe("Vibe process pool", () => {
     const { manager, children, running } = pool({ warmMs: 80 })
     try {
       await manager.run(request("ses_a", asked).value, signal())
-      await manager.idle("ses_a")
       await manager.prewarm("ses_b")
       expect(running(children[1])).toBe(true)
       await until(() => !running(children[1]))
-      // The session that ran keeps its own, which the short time does not apply to
+      // The session that ran keeps its own
       expect(running(children[0])).toBe(true)
     } finally {
       await manager.close()
     }
   })
 
-  test("past the limit, the idle session used longest ago gives up its process, and resumes in a new one", async () => {
+  test("past the limit, an idle process with other tools gives way, the least recently used first", async () => {
     const { manager, children, running, alive } = pool({ maxProcesses: 2 })
+    const tool = (name: string) => [{ ...lookup, name }, lookup]
     try {
       for (const id of ["ses_1", "ses_2"]) {
-        await manager.run(request(id, asked).value, signal())
+        await manager.run(request(id, asked, tool(id)).value, signal())
         await manager.idle(id)
       }
       expect(alive()).toBe(2)
 
-      await manager.run(request("ses_3", asked).value, signal())
+      await manager.run(request("ses_3", asked, tool("ses_3")).value, signal())
       await until(() => !running(children[0]))
       expect(running(children[1])).toBe(true)
       expect(children).toHaveLength(3)
-
-      // ses_1 comes back: ses_2 was used longest ago now
-      await manager.idle("ses_3")
-      const back = request("ses_1", asked)
-      await manager.run(back.value, signal())
-      expect(back.parts.some((part) => part.type === "tool-call")).toBe(true)
-      await until(() => !running(children[1]))
-      expect(alive()).toBe(2)
     } finally {
       await manager.close()
     }
   })
 
+  test("sessions that take turns share one process, and each keeps its own Vibe session", async () => {
+    const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "order.log")
+    const { manager, children, saved } = pool({ extra: { FAKE_VIBE_UNIQUE: "1", FAKE_VIBE_ORDER_LOG: log } })
+    try {
+      for (const id of ["ses_1", "ses_2", "ses_3"]) {
+        await manager.run(request(id, asked).value, signal())
+        await manager.run(request(id, answered).value, signal())
+        await manager.idle(id)
+      }
+      expect(children).toHaveLength(1)
+      const first = saved.get("ses_1")!.vibeSessionId
+      expect(new Set([...saved.values()].map((item) => item.vibeSessionId)).size).toBe(3)
+
+      // The first one comes back: its own Vibe session is resumed and gets only the new message
+      const back = request("ses_1", [...answered, said("ok"), user("again")])
+      await manager.run(back.value, signal())
+      expect(back.parts.some((part) => part.type === "tool-call")).toBe(true)
+      expect(children).toHaveLength(1)
+      expect(saved.get("ses_1")).toMatchObject({ vibeSessionId: first, replaced: [] })
+      const turns = (await Bun.file(log).text()).split("\n").filter((line) => line.startsWith("turn "))
+      expect(JSON.parse(turns.at(-1)!.slice(5))).toMatchObject({
+        session: first,
+        message: [{ type: "text", text: "again" }],
+      })
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("Locations share processes and one limit", async () => {
+    const shared = VibeSessions.shared()
+    const one = pool({ shared, maxProcesses: 1 })
+    const two = pool({ shared, maxProcesses: 1 })
+    try {
+      await one.manager.run(request("ses_1", asked).value, signal())
+      await one.manager.idle("ses_1")
+      await two.manager.run(request("ses_2", asked).value, signal())
+      expect(one.children.length + two.children.length).toBe(1)
+      await two.manager.idle("ses_2")
+
+      // Other tools need a process of their own, and the other Location's idle one makes room
+      await one.manager.run(request("ses_3", asked, [lookup, other]).value, signal())
+      await until(() => one.alive() + two.alive() === 1)
+      // Closing a Location leaves a process that moved to another one alone
+      await two.manager.close()
+      expect(one.alive()).toBe(1)
+    } finally {
+      await one.manager.close()
+      await two.manager.close()
+    }
+  })
+
+  test("idle processes left by parallel sessions stop soon, except one", async () => {
+    const { manager, children, alive } = pool({ warmMs: 100 })
+    try {
+      const ids = ["ses_1", "ses_2", "ses_3"]
+      await Promise.all(ids.map((id) => manager.run(request(id, asked).value, signal())))
+      expect(children).toHaveLength(3)
+      await Promise.all(ids.map((id) => manager.idle(id)))
+      await until(() => alive() === 1)
+      await Bun.sleep(300)
+      expect(alive()).toBe(1)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("a process started near the end of the window is replaced once there is room for long answers again", async () => {
+    const { manager, children } = pool()
+    try {
+      await manager.run({ ...request("ses_1", asked).value, maxOutputTokens: 1_024 }, signal())
+      await manager.run({ ...request("ses_1", answered).value, maxOutputTokens: 1_024 }, signal())
+      const next = request("ses_1", [...answered, said("ok"), user("again")])
+      await manager.run({ ...next.value, maxOutputTokens: 32_000 }, signal())
+      expect(children).toHaveLength(2)
+      expect(next.parts.some((part) => part.type === "tool-call")).toBe(true)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("a process keeps nothing of the steps it has served", async () => {
+    const { manager } = pool()
+    try {
+      const kept: WeakRef<object>[] = []
+      const serve = async (id: string) => {
+        const first = request(id, structuredClone(asked))
+        const second = request(id, structuredClone(answered))
+        kept.push(new WeakRef(first.value.prompt), new WeakRef(second.value.prompt))
+        await manager.run(first.value, signal())
+        await manager.run(second.value, signal())
+      }
+      for (const id of ["ses_1", "ses_2", "ses_3", "ses_4"]) {
+        await serve(id)
+        await manager.idle(id)
+      }
+      await Bun.sleep(50)
+      Bun.gc(true)
+      await Bun.sleep(50)
+      Bun.gc(true)
+      // The collector is conservative about the stack, so the last step may stay
+      expect(kept.filter((item) => item.deref()).length).toBeLessThanOrEqual(2)
+    } finally {
+      await manager.close()
+    }
+  })
   test("a session holding a call keeps its process even when that leaves the pool over its limit", async () => {
     const { manager, children, running } = pool({ maxProcesses: 1 })
     try {
@@ -271,7 +374,6 @@ describe("Vibe process pool", () => {
     })
     try {
       await manager.run(request("ses_a", asked).value, signal())
-      await manager.idle("ses_a")
 
       // A title before the new session's first step, and one after it was prewarmed
       await manager.utility(title("Name this chat"), signal())
@@ -299,7 +401,6 @@ describe("Vibe process pool", () => {
     })
     try {
       await manager.run({ ...request("ses_a", asked).value, maxOutputTokens: 1_024 }, signal())
-      await manager.idle("ses_a")
       await manager.prewarm("ses_b")
       expect(limits).toEqual(["1024", undefined])
     } finally {
@@ -317,9 +418,9 @@ describe("Vibe process pool", () => {
         manager.run(request("ses_b", asked).value, signal()),
         manager.run(request("ses_c", asked).value, signal()),
       ])
-      expect(children.filter((child) => child.exitCode === null && child.signalCode === null).length).toBeLessThanOrEqual(
-        2,
-      )
+      expect(
+        children.filter((child) => child.exitCode === null && child.signalCode === null).length,
+      ).toBeLessThanOrEqual(2)
     } finally {
       await manager.close()
     }
@@ -328,7 +429,6 @@ describe("Vibe process pool", () => {
   test("closing stops the warm process too", async () => {
     const { manager, alive } = pool()
     await manager.run(request("ses_a", asked).value, signal())
-    await manager.idle("ses_a")
     await manager.prewarm("ses_b")
     expect(alive()).toBe(2)
     await manager.close()

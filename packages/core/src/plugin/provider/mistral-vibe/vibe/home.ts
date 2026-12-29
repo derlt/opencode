@@ -21,5 +21,10 @@ export async function ensure(dataDir: string) {
 export async function pin(home: string, account: boolean) {
   const file = path.join(home, "auth_mechanism.json")
   if (!account) return rm(file, { force: true })
-  await Bun.write(file, JSON.stringify({ version: 1, mechanism: "oidc", source: "explicit" }))
+  // Left alone when it is right: another Vibe starting in this home may be reading it
+  const pinned = JSON.stringify({ version: 1, mechanism: "oidc", source: "explicit" })
+  const current = await Bun.file(file)
+    .text()
+    .catch(() => undefined)
+  if (current !== pinned) await Bun.write(file, pinned)
 }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
+import type { ChildProcess } from "node:child_process"
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -488,20 +489,75 @@ describe("VibeSessions", () => {
     }
   })
 
-  test("tool results with no held call start a new Vibe session with them as history, instead of failing", async () => {
-    const { store, saved } = memoryStore()
-    const first = sessions(store)
-    await first.run(request("ses_12", asked).value, new AbortController().signal)
+  test("tool results that come after an opencode restart are added to the same Vibe session, which keeps its cache", async () => {
+    const first = await recorded()
+    await first.manager.run(request("ses_12", asked).value, idleSignal())
     // opencode restarts while the call is held: nothing is held any more
-    await first.close()
-    const restarted = sessions(store)
+    await first.manager.close()
+    const restarted = await recorded()
+    restarted.saved.set("ses_12", first.saved.get("ses_12")!)
     try {
       const out = request("ses_12", answered)
-      await restarted.run(out.value, new AbortController().signal)
+      await restarted.manager.run(out.value, idleSignal())
       expect(out.parts.at(-1)).toMatchObject({ type: "finish" })
-      expect(saved.get("ses_12")?.replaced).toEqual(["sess-1"])
+      expect(restarted.saved.get("ses_12")).toMatchObject({
+        vibeSessionId: first.saved.get("ses_12")!.vibeSessionId,
+        replaced: [],
+      })
+      const message = (await restarted.turns()).at(-1)!.message.map((block) => block.text)
+      expect(message[0]).toContain("The tool lookup returned: value-42")
+      expect(message[1]).toStartWith("Continue the task")
     } finally {
-      await restarted.close()
+      await restarted.manager.close()
+    }
+  })
+
+  test("results of calls another model made mean Vibe missed its replies, so its session is replaced", async () => {
+    const { manager, saved } = await recorded()
+    try {
+      await manager.run(request("ses_1", asked).value, idleSignal())
+      await manager.idle("ses_1")
+      const other: LanguageModelV3Prompt = [
+        ...answered,
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "other-1", toolName: "lookup", input: { key: "beta" } }],
+        },
+        {
+          role: "tool",
+          content: [
+            { type: "tool-result", toolCallId: "other-1", toolName: "lookup", output: { type: "text", value: "v" } },
+          ],
+        },
+      ]
+      await manager.run(request("ses_1", other).value, idleSignal())
+      expect(saved.get("ses_1")?.replaced).toHaveLength(1)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("the same tools in another order, or with other key order in a schema, reach Vibe the same", async () => {
+    const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "tools.log")
+    const { manager, children } = await recorded("ok", { FAKE_VIBE_TOOLS_LOG: log })
+    const other: LanguageModelV3FunctionTool = {
+      ...lookup,
+      name: "another",
+      inputSchema: { type: "object", properties: { b: { type: "string" }, a: { type: "string" } } },
+    }
+    const swapped: LanguageModelV3FunctionTool = {
+      ...other,
+      inputSchema: { properties: { a: { type: "string" }, b: { type: "string" } }, type: "object" },
+    }
+    try {
+      await manager.run({ ...request("ses_1", asked).value, tools: [lookup, other] }, idleSignal())
+      // Its call is held, so the second session needs a process of its own
+      await manager.run({ ...request("ses_2", asked).value, tools: [swapped, lookup] }, idleSignal())
+      expect(children).toHaveLength(2)
+      const [one, two] = (await Bun.file(log).text()).trim().split("\n")
+      expect(one).toBe(two!)
+    } finally {
+      await manager.close()
     }
   })
 
@@ -663,5 +719,211 @@ describe("VibeSessions", () => {
     await expect(manager.run(request("ses_4", asked).value, new AbortController().signal)).rejects.toThrow(
       "not installed",
     )
+  })
+
+  // Runs steps against a fake that tells sessions apart and records what each Vibe turn was given
+  async function recorded(mode = "ok", extra: Record<string, string> = {}) {
+    const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "order.log")
+    const { store, saved } = memoryStore()
+    const children: ChildProcess[] = []
+    const manager = VibeSessions.make({
+      executable: () => process.execPath,
+      env: async () =>
+        ({ ...process.env, FAKE_VIBE_MODE: mode, FAKE_VIBE_UNIQUE: "1", FAKE_VIBE_ORDER_LOG: log, ...extra }) as Record<
+          string,
+          string
+        >,
+      cwd: process.cwd(),
+      store,
+      clientVersion: "test",
+      spawn: (executable, args, options) => {
+        const child = spawn(executable, [fake, ...args], {
+          env: options.env,
+          cwd: options.cwd,
+          stdio: ["pipe", "pipe", "pipe"],
+        })
+        children.push(child)
+        return child
+      },
+    })
+    const lines = async () => ((await Bun.file(log).exists()) ? (await Bun.file(log).text()).trim().split("\n") : [])
+    const turns = async () =>
+      (await lines())
+        .filter((line) => line.startsWith("turn "))
+        .map((line) => JSON.parse(line.slice(5)) as { session: string; prompt: string; message: { text: string }[] })
+    return { manager, saved, children, lines, turns }
+  }
+  const said = (text: string): LanguageModelV3Message => ({ role: "assistant", content: [{ type: "text", text }] })
+  const idleSignal = () => new AbortController().signal
+
+  test("a changed system prompt applies to the same Vibe session without starting a process", async () => {
+    const { manager, saved, children, turns } = await recorded()
+    try {
+      await manager.run(request("ses_1", asked).value, idleSignal())
+      await manager.run(request("ses_1", answered).value, idleSignal())
+      const vibe = saved.get("ses_1")!.vibeSessionId
+      const next: LanguageModelV3Prompt = [
+        { role: "system", content: "You are a pirate." },
+        ...answered.slice(1),
+        said("ok"),
+        user("again"),
+      ]
+      await manager.run(request("ses_1", next).value, idleSignal())
+      expect(children).toHaveLength(1)
+      expect(saved.get("ses_1")).toMatchObject({ vibeSessionId: vibe, replaced: [] })
+      const last = (await turns()).at(-1)!
+      expect(last.session).toBe(vibe)
+      expect(last.prompt).toStartWith("You are a pirate.")
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("two messages queued together continue the Vibe session, and only the ones it lacks are sent", async () => {
+    const { manager, saved, turns } = await recorded()
+    try {
+      await manager.run(request("ses_1", asked).value, idleSignal())
+      await manager.run(request("ses_1", answered).value, idleSignal())
+      const queued: LanguageModelV3Prompt = [...answered, said("ok"), user("one"), user("two")]
+      await manager.run(request("ses_1", queued).value, idleSignal())
+      expect((await turns()).at(-1)!.message.map((block) => block.text)).toEqual(["one", "two"])
+      // That Vibe turn is interrupted before a reply, so the next prompt still has both without an answer
+      await manager.idle("ses_1")
+      await manager.run(request("ses_1", [...queued, user("three")]).value, idleSignal())
+      expect((await turns()).at(-1)!.message.map((block) => block.text)).toEqual(["three"])
+      expect(saved.get("ses_1")).toMatchObject({ replaced: [], userSeen: 4 })
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("a compaction that leaves the same number of user messages still replaces the Vibe session", async () => {
+    const { manager, saved, turns } = await recorded()
+    try {
+      await manager.run(request("ses_1", asked).value, idleSignal())
+      await manager.run(request("ses_1", answered).value, idleSignal())
+      const vibe = saved.get("ses_1")!.vibeSessionId
+      // One user message seen, and the compacted history has one before the new one
+      const compacted: LanguageModelV3Prompt = [
+        system,
+        user("<conversation-checkpoint>summary</conversation-checkpoint>"),
+        said("ok"),
+        user("go on"),
+      ]
+      await manager.run(request("ses_1", compacted).value, idleSignal())
+      expect((await turns()).at(-1)!.session).not.toBe(vibe)
+      expect(saved.get("ses_1")).toMatchObject({ replaced: [vibe], userSeen: 2 })
+      // The old one is deleted once the session is idle
+      await manager.idle("ses_1")
+      expect(saved.get("ses_1")?.replaced).toEqual([])
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("a Vibe session that is gone is replaced from opencode's history instead of failing every message", async () => {
+    const first = await recorded()
+    await first.manager.run(request("ses_1", asked).value, idleSignal())
+    await first.manager.run(request("ses_1", answered).value, idleSignal())
+    await first.manager.close()
+    const after = await recorded("lost-session")
+    after.saved.set("ses_1", first.saved.get("ses_1")!)
+    try {
+      const out = request("ses_1", [...answered, said("ok"), user("again")])
+      await after.manager.run(out.value, idleSignal())
+      expect(out.parts.some((part) => part.type === "tool-call")).toBe(true)
+      expect(after.saved.get("ses_1")?.replaced).toEqual([first.saved.get("ses_1")!.vibeSessionId])
+    } finally {
+      await after.manager.close()
+    }
+  })
+
+  test("a tool result Vibe never got is added in front of the message that follows it", async () => {
+    const { manager, saved, turns } = await recorded()
+    try {
+      await manager.run(request("ses_1", asked).value, idleSignal())
+      // The tool finished, but opencode stopped before the next step could hand its result over
+      await manager.idle("ses_1")
+      await manager.run(request("ses_1", [...answered, user("go on")]).value, idleSignal())
+      expect(saved.get("ses_1")?.replaced).toEqual([])
+      const message = (await turns()).at(-1)!.message.map((block) => block.text)
+      expect(message[0]).toContain("The tool lookup returned: value-42")
+      expect(message.slice(1)).toEqual(["go on"])
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("deleting a session deletes the Vibe session its process has open", async () => {
+    const { manager, saved, lines } = await recorded()
+    try {
+      await manager.run(request("ses_1", asked).value, idleSignal())
+      await manager.run(request("ses_1", answered).value, idleSignal())
+      const vibe = saved.get("ses_1")!.vibeSessionId
+      await manager.remove("ses_1")
+      expect(await lines()).toContain(`delete ${vibe}`)
+      expect(saved.has("ses_1")).toBe(false)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("an abort while Vibe starts the turn still interrupts it", async () => {
+    const { manager, lines } = await recorded("endless")
+    try {
+      const abort = new AbortController()
+      const running = manager.run(request("ses_1", asked).value, abort.signal)
+      while (!(await lines()).some((line) => line.startsWith("turn "))) await Bun.sleep(5)
+      abort.abort()
+      await running
+      expect(await lines()).toContain("interrupt")
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("an aborted step does not hand its tool results to the model", async () => {
+    const { manager, lines } = await recorded()
+    try {
+      await manager.run(request("ses_1", asked).value, idleSignal())
+      await expect(manager.run(request("ses_1", answered).value, AbortSignal.abort())).rejects.toThrow("Aborted")
+      expect(await lines()).not.toContain("answered")
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("an idle event does not release the calls of a step asked for right after it", async () => {
+    const { manager, saved } = await recorded()
+    try {
+      await manager.run(request("ses_1", asked).value, idleSignal())
+      const out = request("ses_1", answered)
+      await Promise.all([manager.idle("ses_1"), manager.run(out.value, idleSignal())])
+      const text = out.parts.flatMap((part) => (part.type === "text-delta" ? [part.delta] : [])).join("")
+      expect(text).toBe("got value-42 via m")
+      expect(saved.get("ses_1")?.replaced).toEqual([])
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("a failed step leaves no rejection behind when its process stops later", async () => {
+    const seen: unknown[] = []
+    const listen = (cause: unknown) => void seen.push(cause)
+    process.on("unhandledRejection", listen)
+    const { manager } = await recorded("refuse-turn")
+    try {
+      await expect(manager.run(request("ses_1", asked).value, idleSignal())).rejects.toThrow("no turn")
+      await manager.close()
+      await Bun.sleep(50)
+      expect(seen).toEqual([])
+    } finally {
+      process.off("unhandledRejection", listen)
+      await manager.close()
+    }
+  })
+
+  test("half a character at the cut does not reach Vibe, which cannot encode it", () => {
+    expect(VibeSessions.fit("a".repeat(7_999) + "😀" + "b".repeat(20_000)).isWellFormed()).toBe(true)
   })
 })

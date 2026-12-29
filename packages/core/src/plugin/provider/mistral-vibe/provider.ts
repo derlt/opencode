@@ -75,9 +75,10 @@ export const register = Effect.fn("VibeProvider.register")(function* (ctx: Conte
   )
 
   // Check on every start while connected, in the background. The saved list is only as good as the key it was probed
-  // with, and a list saved without one holds just Vibe's two built-in models.
+  // with, and a list saved without one holds just Vibe's two built-in models. Every Location does this, so they share
+  // one check.
   if (yield* ctx.integration.connection.active(ID)) {
-    yield* status.refresh().pipe(Effect.forkScoped)
+    yield* status.refresh(true).pipe(Effect.forkScoped)
   }
 })
 

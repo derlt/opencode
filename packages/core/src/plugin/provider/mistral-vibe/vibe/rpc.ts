@@ -102,13 +102,14 @@ const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unkno
 
 function parse(line: string): Record<string, unknown> | undefined {
   const value = decodeJson(line)
-  return Option.isSome(value) && typeof value.value === "object" && value.value !== null && !Array.isArray(value.value)
-    ? asRecord(value.value)
-    : undefined
+  return Option.isSome(value) && isRecord(value.value) ? value.value : undefined
 }
 
+// Not a copy: this runs for every streamed token
 function asRecord(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {}
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? Object.fromEntries(Object.entries(value))
-    : {}
 }

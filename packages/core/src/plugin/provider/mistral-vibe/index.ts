@@ -1,9 +1,11 @@
 import { define } from "@opencode/plugin/effect/plugin"
 import { Global } from "@opencode/util/global"
 import { Effect, Option, Schema, Stream } from "effect"
+import { stat } from "node:fs/promises"
 import { App } from "../../../app.js"
 import { Environment } from "../../../environment/index.js"
 import { Flag } from "../../../flag.js"
+import { LocationServiceMap } from "../../../location-service-map.js"
 import { which } from "../../../util/which.js"
 import type { PluginInternal } from "../../internal.js"
 import { VibeAISDK } from "./aisdk.js"
@@ -22,6 +24,8 @@ export const ID = "opencode.provider.mistral-vibe"
 const Saved = Schema.Struct({
   vibeSessionId: Schema.String,
   userSeen: Schema.Number,
+  anchor: Schema.optionalKey(Schema.String),
+  calls: Schema.optionalKey(Schema.Array(Schema.String)),
   replaced: Schema.Array(Schema.String),
   compacted: Schema.optionalKey(Schema.Boolean),
   totals: Schema.optionalKey(
@@ -36,10 +40,20 @@ const Saved = Schema.Struct({
 })
 const savedKey = (sessionID: string) => `session:${sessionID}`
 
+/** How old a check of Vibe may be for a Location that starts: its model list is saved and changes rarely. */
+const RECENT_CHECK_MS = 60 * 60_000
+/** The same for a new connection, which every loaded Location answers with a check of its own. */
+const SAME_CHECK_MS = 10_000
+
 export const make = (
   options: { readonly spawn?: VibeSessions.Dependencies["spawn"]; readonly executable?: () => string | undefined } = {},
-) =>
-  define({
+) => {
+  // Every Location makes its own instance of the plugin. They share the processes and the check of Vibe itself, which
+  // costs a process too.
+  const shared = VibeSessions.shared()
+  let checked: { readonly key: string; readonly at: number; readonly result: Promise<VibeProbe.Result> } | undefined
+
+  return define({
     id: ID,
     effect: Effect.fn("MistralVibe.Plugin")(function* (ctx) {
       // The agent socket is a Unix socket, and Vibe does not support Windows. Vibe also runs as a local program, so skip
@@ -87,6 +101,7 @@ export const make = (
         cwd: ctx.location.directory,
         clientVersion: app.version,
         spawn: options.spawn,
+        shared,
         idleMs: minutes(process.env.OPENCODE_VIBE_IDLE_MINUTES),
         maxProcesses: positive(process.env.OPENCODE_VIBE_MAX_PROCESSES),
         store: {
@@ -98,6 +113,8 @@ export const make = (
                 vibeSessionId: saved.vibeSessionId,
                 userSeen: saved.userSeen,
                 replaced: [...saved.replaced],
+                ...(saved.anchor === undefined ? {} : { anchor: saved.anchor }),
+                ...(saved.calls === undefined ? {} : { calls: [...saved.calls] }),
                 ...(saved.totals ? { totals: { ...saved.totals } } : {}),
                 ...(saved.compacted === undefined ? {} : { compacted: saved.compacted }),
               }),
@@ -109,14 +126,33 @@ export const make = (
 
       const status = yield* VibeStatus.make({
         executable,
-        probe: async (path) =>
-          VibeProbe.run({
+        probe: async (path, recent) => {
+          const values = await env({})
+          const installed = await stat(path).catch(() => undefined)
+          const key = JSON.stringify([
+            path,
+            installed?.mtimeMs,
+            values.VIBE_HOME,
+            values.MISTRAL_API_KEY,
+            values[VibeEnv.ACCOUNT_FLAG],
+          ])
+          const age = checked?.key === key ? Date.now() - checked.at : Infinity
+          if (checked && age < (recent ? RECENT_CHECK_MS : SAME_CHECK_MS)) return checked.result
+          const result = VibeProbe.run({
             executable: path,
-            env: await env({}),
+            env: values,
             cwd: ctx.location.directory,
             clientVersion: app.version,
             spawn: options.spawn,
-          }),
+          })
+          const check = { key, at: Date.now(), result }
+          checked = check
+          // The next check starts over after a failure
+          result.catch(() => {
+            if (checked === check) checked = undefined
+          })
+          return result
+        },
       })
 
       yield* ctx.event
@@ -126,24 +162,38 @@ export const make = (
             "session.execution.failed",
             "session.execution.interrupted",
             "session.deleted",
+            "session.archived",
+            "session.moved",
             "session.created",
             "session.model.selected",
           ],
         })
         .pipe(
           Stream.runForEach((event) =>
-            Effect.promise(async () => {
-              if (event.type === "session.deleted") return sessions.remove(event.data.sessionID)
+            Effect.sync(() => {
+              const sessionID = event.data.sessionID
+              // Nothing here is awaited: stopping, deleting and starting take seconds, and other sessions' events wait
+              // behind this one. The work for one session keeps its order in the session's own queue. A failure must not
+              // end the subscription either, or no process would be stopped again.
+              const start = (task: Promise<void>) =>
+                void task.catch((cause: unknown) =>
+                  run(Effect.logWarning("Mistral Vibe session event failed", { type: event.type, sessionID, cause })),
+                )
+              if (event.type === "session.deleted") return start(sessions.remove(sessionID))
+              if (event.type === "session.archived") return start(sessions.release(sessionID))
+              if (event.type === "session.moved") {
+                // It reaches both Locations, and the destination may already be running the session
+                if (LocationServiceMap.equal(event.data.location, ctx.location)) return
+                return start(sessions.release(sessionID))
+              }
               if (event.type === "session.created" || event.type === "session.model.selected") {
-                // A session that picks a Vibe model will probably send a message next: start its process now. Not
-                // awaited (starting takes seconds and other sessions' events wait behind this one), and not for a
+                // A session that picks a Vibe model will probably send a message next: start its process now. Not for a
                 // subagent, whose tools are not the chat's.
                 const child = event.type === "session.created" && event.data.parentID !== undefined
-                if (!child && event.data.model?.providerID === VibeProvider.ID)
-                  void sessions.prewarm(event.data.sessionID).catch(() => undefined)
+                if (!child && event.data.model?.providerID === VibeProvider.ID) start(sessions.prewarm(sessionID))
                 return
               }
-              return sessions.idle(event.data.sessionID)
+              return start(sessions.idle(sessionID))
             }),
           ),
           Effect.forkScoped({ startImmediately: true }),
@@ -163,6 +213,7 @@ export const make = (
       yield* VibeSessionHooks.register(ctx)
     }),
   } satisfies PluginInternal.InternalPlugin)
+}
 
 // Vibe cannot switch a timeout off, so `false` becomes a day. The stream idle timeout counts silence between chunks.
 const NO_TIMEOUT_SECONDS = 86_400

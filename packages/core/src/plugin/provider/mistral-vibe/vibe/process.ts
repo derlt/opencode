@@ -6,6 +6,12 @@ import { VibeEnv } from "./env.js"
 import { VibeRpc } from "./rpc.js"
 import { VibeSocket } from "./socket.js"
 
+/**
+ * `runtime/updated` repeats Vibe's whole configuration (about 150 KB) every turn, three quarters of all it sends, and
+ * nothing here reads it. Vibe always sends the notifications that carry an `eventId`, whatever is listed.
+ */
+const DISABLED_NOTIFICATIONS = ["runtime/updated", "storage/usage/updated"]
+
 export type Spawn = (
   executable: string,
   args: string[],
@@ -38,6 +44,11 @@ export interface Interface {
   readonly onCall: (handler: ((call: VibeSocket.Call) => void) | undefined) => void
   /** Resolves with the exit code once Vibe's process is gone. */
   readonly exited: Promise<number | null>
+  /**
+   * Calls the listener once Vibe's process is gone, at once when it already is. Returns how to stop listening, which
+   * every step must do: what a listener captures (a step's whole prompt) stays in memory while the process lives.
+   */
+  readonly onExit: (listener: () => void) => () => void
   readonly stderr: () => string
   /** Closes stdin (Vibe exits 0), kills the recorded PID after the grace period, removes the socket folder. */
   readonly stop: () => Promise<void>
@@ -58,9 +69,14 @@ export async function start(options: Options): Promise<Interface> {
     },
   })
 
-  const child = (options.spawn ?? realSpawn)(options.executable, ["--agent-socket", socket.path], {
-    env: options.env,
-    cwd: options.cwd,
+  const child = await Promise.try(() =>
+    (options.spawn ?? realSpawn)(options.executable, ["--agent-socket", socket.path], {
+      env: options.env,
+      cwd: options.cwd,
+    }),
+  ).catch(async (error: unknown) => {
+    await socket.close()
+    throw error
   })
   let stderr = ""
   child.stderr.on("data", (chunk: Buffer) => {
@@ -69,6 +85,14 @@ export async function start(options: Options): Promise<Interface> {
   const exited = new Promise<number | null>((resolve) => {
     child.once("exit", (code) => resolve(code))
     child.once("error", () => resolve(null))
+  })
+  const exitListeners = new Set<() => void>()
+  let gone = false
+  void exited.then(() => {
+    gone = true
+    const listeners = [...exitListeners]
+    exitListeners.clear()
+    listeners.forEach((listener) => listener())
   })
   const rpc = VibeRpc.make(child)
   const pid = child.pid
@@ -111,7 +135,7 @@ export async function start(options: Options): Promise<Interface> {
         version: options.clientVersion,
         ...(account ? { entrypoint: "programmatic" } : {}),
       },
-      capabilities: { callbackKinds: [] },
+      capabilities: { callbackKinds: [], disabledNotifications: DISABLED_NOTIFICATIONS },
     })
     .then((result) => {
       // Never run on an API key in place of the account the user picked
@@ -149,6 +173,14 @@ export async function start(options: Options): Promise<Interface> {
       handler = next
     },
     exited,
+    onExit: (listener) => {
+      if (gone) {
+        listener()
+        return () => {}
+      }
+      exitListeners.add(listener)
+      return () => void exitListeners.delete(listener)
+    },
     stderr: () => stderr,
     stop,
   }

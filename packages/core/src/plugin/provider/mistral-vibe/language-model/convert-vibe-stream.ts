@@ -25,10 +25,15 @@ export class VibeError extends Error {
   }
 }
 
+export type Finished = "tool-calls" | "turn" | "bypassed"
+
 export interface Output {
   readonly parts: LanguageModelV3StreamPart[]
-  /** The step is over: `tool-calls` when calls are held, otherwise the Vibe turn ended. */
-  readonly finished?: "tool-calls" | "turn"
+  /**
+   * The step is over: `tool-calls` when calls are held, `turn` when the Vibe turn ended. After `bypassed` the Vibe turn
+   * still runs, so its process must stop.
+   */
+  readonly finished?: Finished
   /**
    * Vibe compacted its own history, so it no longer matches opencode's. Automatic compaction arrives as a `checkpoint`
    * entry with `kind: "compaction"`, not as a `session/compacted` notification. Both count.
@@ -124,7 +129,9 @@ export function make(
       const toolName = VibeToolNames.original(call.name, tools)
       if (!toolName || call.parentSessionId) {
         call.answer({ error: { message: `${call.name} is not available here` } })
-        // Its effect was counted when it was added, but it will never become a tool call, so the batch must not wait for it
+        // Its effect was counted when it was added, but it will never become a tool call, so the batch must not wait for
+        // it. The effect settles as failed later, which must not drop it a second time.
+        arrivedIds.add(call.toolCallId)
         return drop() ?? { parts: [] }
       }
       arrived += 1
@@ -197,7 +204,7 @@ export function make(
       ) {
         arrivedIds.add(effect.toolCallId)
         const out = drop()
-        if (out) return out
+        if (out) return { ...out, parts: [...parts, ...out.parts] }
       }
     }
     return { parts }
@@ -268,7 +275,7 @@ export function make(
           ),
         },
       ],
-      finished: "turn",
+      finished: "bypassed",
     }
   }
 }
@@ -295,7 +302,5 @@ function number(value: unknown, fallback: number) {
 }
 
 function record(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? Object.fromEntries(Object.entries(value))
-    : {}
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
 }

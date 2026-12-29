@@ -79,6 +79,9 @@ export async function listen(options: Options): Promise<Interface> {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject)
     server.listen(socketPath, resolve)
+  }).catch(async (error: unknown) => {
+    await rm(folder, { recursive: true, force: true })
+    throw error
   })
   await chmod(socketPath, 0o600)
 
@@ -101,11 +104,17 @@ function serve(connection: Socket, options: Options, handshake: PromiseWithResol
   connection.on("close", () => closed.resolve())
   connection.on("error", () => closed.resolve())
   connection.on("data", (chunk: string) => {
-    buffer += chunk
-    const end = buffer.indexOf("\n")
-    if (handled || end === -1) return
+    if (handled) return
+    // Only the new chunk can hold the line's end: a tool input can be megabytes in small chunks
+    const end = chunk.indexOf("\n")
+    if (end === -1) {
+      buffer += chunk
+      return
+    }
     handled = true
-    const request = parse(buffer.slice(0, end))
+    const request = parse(buffer + chunk.slice(0, end))
+    // The connection stays open while the call is held, for hours when it waits on a permission
+    buffer = ""
     if (!request) return connection.end()
     const reply = (result: Record<string, unknown>) => {
       if (answered || connection.destroyed) return
@@ -176,7 +185,9 @@ function parse(line: string): { id: unknown; method: string; params: Record<stri
 }
 
 function record(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {}
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? Object.fromEntries(Object.entries(value))
-    : {}
 }

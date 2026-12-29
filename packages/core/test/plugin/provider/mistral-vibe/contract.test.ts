@@ -9,7 +9,7 @@ import { PROTOCOL_VERSION } from "@opencode/core/plugin/provider/mistral-vibe/vi
 // bump testedMax only after the canary passes. The fixtures may stay at an older tag.
 const contract = JSON.parse(
   readFileSync(join(import.meta.dir, "../../../../src/plugin/provider/mistral-vibe/contract.json"), "utf8"),
-) as { min: string; testedMax: string; protocolVersion: number; fixtureTag: string }
+) as { min: string; testedMax: string; protocolVersion: number; fixtureTag: string; methods: string[] }
 
 describe("Vibe contract", () => {
   test("the provider's minimum version is the contract's", () => {
@@ -22,6 +22,16 @@ describe("Vibe contract", () => {
 
   test("the tested range is not below the minimum", () => {
     expect(VibeProbe.supported(contract.testedMax, contract.min)).toBe(true)
+  })
+
+  test("the contract lists every method the provider calls", async () => {
+    const folder = join(import.meta.dir, "../../../../src/plugin/provider/mistral-vibe")
+    const sources = await Promise.all(
+      [...new Bun.Glob("**/*.ts").scanSync(folder)].map((file) => Bun.file(join(folder, file)).text()),
+    )
+    const called = sources.flatMap((text) => [...text.matchAll(/request\(\s*"([^"]+)"/g)].map((match) => match[1]!))
+    expect(called).toContain("turn/start")
+    expect(called.filter((method) => !contract.methods.includes(method))).toEqual([])
   })
 
   test("the recorded fixtures are not newer than the tested version", () => {

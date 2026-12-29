@@ -29,14 +29,16 @@
     "initialized",
     "config/read",
     "config/effective/read",
+    "config/model/write",
     "session/start",
     "session/resume",
     "session/delete",
     "session/context/inject",
-    "session/rewind",
     "storage/sessions/delete",
     "turn/start",
     "turn/steer",
-    "turn/interrupt"
+    "turn/interrupt",
+    "setup/oidc-start",
+    "setup/oidc-poll"
   ]
 }

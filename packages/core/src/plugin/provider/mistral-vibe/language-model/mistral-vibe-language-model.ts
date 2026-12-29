@@ -55,7 +55,14 @@ export class Model implements LanguageModelV3 {
         task = (
           standalone
             ? this.dependencies.utility(
-                { model: this.modelId, apiKey: this.apiKey, timeouts: this.timeouts, prompt: options.prompt, emit },
+                {
+                  model: this.modelId,
+                  effort: typeof effort === "string" ? effort : undefined,
+                  apiKey: this.apiKey,
+                  timeouts: this.timeouts,
+                  prompt: options.prompt,
+                  emit,
+                },
                 signal,
               )
             : this.dependencies.run(

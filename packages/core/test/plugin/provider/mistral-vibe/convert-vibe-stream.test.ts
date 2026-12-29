@@ -126,7 +126,7 @@ describe("ConvertVibeStream", () => {
       entryId: "effect-1",
       patch: [{ op: "replace", path: "/state/status", value: "completed" }],
     })
-    expect(out.finished).toBe("turn")
+    expect(out.finished).toBe("bypassed")
     const error = out.parts.find((part) => part.type === "error")
     expect(error?.error).toBeInstanceOf(ConvertVibeStream.VibeError)
   })
@@ -281,5 +281,33 @@ describe("refused calls", () => {
     expect(convert.call(call("b", "subagent")).finished).toBeUndefined()
     // the one real call completes the batch
     expect(convert.call(call("a")).finished).toBe("tool-calls")
+  })
+
+  test("a refused call that then settles as failed is dropped from the batch once, so the other calls still end it", () => {
+    const convert = ConvertVibeStream.make([{ ...lookup, name: "read" }])
+    const effect = (n: number, title: string) =>
+      convert.notification("history/entryAdded", {
+        entry: { id: `effect-${n}`, type: "effect", title, toolCallId: `call-${n}`, state: { status: "running" } },
+      })
+    const call = (n: number, name: string) =>
+      convert.call({
+        callbackId: `cb-${n}`,
+        name,
+        input: {},
+        toolCallId: `call-${n}`,
+        answer: () => {},
+        closed: new Promise<void>(() => {}),
+      })
+    effect(1, "opencode.gone")
+    effect(2, "opencode.read")
+    effect(3, "opencode.read")
+    convert.notification("session/statsUpdated", { stats: { modelCalls: 1 } })
+    call(1, "opencode.gone")
+    convert.notification("history/entryUpdated", {
+      entryId: "effect-1",
+      patch: [{ op: "replace", path: "/state/status", value: "failed" }],
+    })
+    expect(call(2, "opencode.read").finished).toBeUndefined()
+    expect(call(3, "opencode.read").finished).toBe("tool-calls")
   })
 })

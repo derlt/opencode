@@ -30,7 +30,7 @@ const socketRequest = (message: Reply) =>
 const write = (message: Reply) => process.stdout.write(JSON.stringify(message) + "\n")
 let eventId = 0
 const notify = (method: string, params: Reply) =>
-  write({ jsonrpc: "2.0", method, params: { eventId: ++eventId, sessionId: "sess-1", ...params } })
+  write({ jsonrpc: "2.0", method, params: { eventId: ++eventId, sessionId: attached, ...params } })
 
 const handshake = await socketRequest({
   jsonrpc: "2.0",
@@ -39,6 +39,8 @@ const handshake = await socketRequest({
   params: { protocolVersion: mode === "bad-handshake" ? 3 : 2, vibeVersion: version },
 })
 if (handshake.error) process.exit(3)
+if (process.env.FAKE_VIBE_TOOLS_LOG)
+  appendFileSync(process.env.FAKE_VIBE_TOOLS_LOG, JSON.stringify((handshake.result as Reply).tools) + "\n")
 // A process offered no tools (a title or summary) has nothing to call, as in the real Vibe
 const noTools = ((handshake.result as Reply | undefined)?.tools as unknown[] | undefined)?.length === 0
 
@@ -64,7 +66,11 @@ const log = (line: string) => {
 let activeModel = "none"
 let lastBlocks = ""
 // Like the real server: no session method works until a session is started or resumed on this connection
-let attached = false
+let attached: string | undefined
+let activePrompt: unknown
+// Every session is `sess-1` unless a test needs to tell them apart
+let started = 0
+const sessionId = () => (process.env.FAKE_VIBE_UNIQUE ? `sess-${process.pid}-${++started}` : "sess-1")
 const lines = createInterface({ input: process.stdin })
 lines.on("line", async (line) => {
   const message = JSON.parse(line) as { id?: number; method: string; params: Reply }
@@ -136,9 +142,11 @@ lines.on("line", async (line) => {
       error: { code: "unauthorized", message: "Missing MISTRAL_API_KEY environment variable for mistral provider" },
     })
   if (message.method === "session/start") {
-    attached = true
+    attached = sessionId()
+    eventId = 0
+    activePrompt = (message.params.agentConfig as Reply | undefined)?.systemPrompt
     activeModel = String(message.params.model ?? "default")
-    return reply({ state: { session: { id: "sess-1" } } })
+    return reply({ state: { session: { id: attached } } })
   }
   if (message.method === "session/resume") {
     // The real server rejects any field it does not know, such as `model`
@@ -148,10 +156,15 @@ lines.on("line", async (line) => {
         id: message.id,
         error: { code: "invalid_params", message: "Extra inputs are not permitted" },
       })
-    attached = true
+    if (mode === "lost-session")
+      return write({ jsonrpc: "2.0", id: message.id, error: { code: "not_found", message: "Session not found" } })
+    // Recorded from 3.2.9: resuming the session that is already open succeeds and ignores the new `agentConfig`
+    if (attached !== message.params.sessionId)
+      activePrompt = (message.params.agentConfig as Reply | undefined)?.systemPrompt
+    attached = String(message.params.sessionId)
     // The real server carries its event numbers on after a resume (recorded: 1003, then 1004, ...)
     eventId = 1000
-    return reply({ lastEventId: eventId, state: { session: { id: "sess-1" }, history: [] } })
+    return reply({ lastEventId: eventId, state: { session: { id: attached }, history: [] } })
   }
   if (message.method === "config/model/write") {
     activeModel = String(message.params.modelAlias)
@@ -161,7 +174,12 @@ lines.on("line", async (line) => {
     // Recorded for tests: the fake is a separate process, so a file is the only way out
     if (process.env.FAKE_VIBE_DELETE_LOG)
       appendFileSync(process.env.FAKE_VIBE_DELETE_LOG, JSON.stringify(message.params.sessionIds) + "\n")
-    return reply({})
+    // Recorded from 3.2.9: the session this process has open is kept
+    const ids = message.params.sessionIds as string[]
+    return reply({
+      removed: ids.filter((id) => id !== attached),
+      kept: ids.filter((id) => id === attached).map((id) => ({ id, reason: "in_use" })),
+    })
   }
   if (message.method === "session/context/inject") {
     // The real server rejects a string here: `input` is a list of content blocks (protocol.py, ContextInjectParams)
@@ -175,6 +193,12 @@ lines.on("line", async (line) => {
     return reply({ entries: [] })
   }
   if (message.method === "turn/steer") log("steer")
+  if (message.method === "session/delete") log(`delete ${String(message.params.sessionId)}`)
+  if (message.method === "turn/interrupt" && mode === "endless") {
+    log("interrupt")
+    reply({})
+    return notify("turn/completed", { turn: { id: "turn-1", status: "interrupted" } })
+  }
   if (message.method === "turn/interrupt" || message.method === "turn/steer" || message.method === "session/delete")
     return reply({})
   if (!attached && ["turn/start", "config/model/write", "session/context/inject"].includes(message.method))
@@ -184,7 +208,15 @@ lines.on("line", async (line) => {
       error: { code: "conflict", message: "Start, resume, or continue a session before using this method" },
     })
   if (message.method === "turn/start") {
+    if (mode === "refuse-turn")
+      return write({ jsonrpc: "2.0", id: message.id, error: { code: "internal", message: "no turn" } })
     lastBlocks = JSON.stringify(message.params.message)
+    log(`turn ${JSON.stringify({ session: attached, prompt: activePrompt, message: message.params.message })}`)
+    if (mode === "endless") {
+      // Slow to answer, so an abort can arrive before the client knows the turn's ID
+      await Bun.sleep(200)
+      return reply({ turn: { id: "turn-1", status: "in_progress" } })
+    }
     reply({ turn: { id: "turn-1", status: "in_progress" } })
     turns += 1
     notify("turn/started", { turn: { id: "turn-1" } })
@@ -225,7 +257,7 @@ lines.on("line", async (line) => {
         name: "opencode.lookup",
         input: { key: "alpha" },
         toolCallId: "call-1",
-        caller: { sessionId: "sess-1" },
+        caller: { sessionId: attached },
       },
     })
     log("answered")

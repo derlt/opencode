@@ -11,12 +11,13 @@ export type State =
 
 export interface Interface {
   readonly state: SubscriptionRef.SubscriptionRef<State>
-  readonly refresh: () => Effect.Effect<void>
+  /** `recent` accepts another Location's check of the same Vibe and key instead of starting a process for it. */
+  readonly refresh: (recent?: boolean) => Effect.Effect<void>
 }
 
 export interface Checks {
   readonly executable: () => string | undefined
-  readonly probe: (executable: string) => Promise<VibeProbe.Result>
+  readonly probe: (executable: string, recent: boolean) => Promise<VibeProbe.Result>
 }
 
 export const make = Effect.fn("VibeStatus.make")(function* (checks: Checks) {
@@ -24,10 +25,10 @@ export const make = Effect.fn("VibeStatus.make")(function* (checks: Checks) {
   const lock = yield* Semaphore.make(1)
 
   // Serialized, so a reconnect checks again after startup instead of racing it
-  const refresh = Effect.fn("VibeStatus.refresh")(function* () {
+  const refresh = Effect.fn("VibeStatus.refresh")(function* (recent = false) {
     const executable = checks.executable()
     if (!executable) return yield* SubscriptionRef.set(state, { type: "missing" })
-    const next = yield* Effect.tryPromise(() => checks.probe(executable)).pipe(
+    const next = yield* Effect.tryPromise(() => checks.probe(executable, recent)).pipe(
       Effect.map((probe): State => ({ type: "ready", probe })),
       Effect.catch((error) =>
         Effect.logWarning("Mistral Vibe check failed", { cause: error.cause }).pipe(

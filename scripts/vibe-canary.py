@@ -196,7 +196,8 @@ async def run(args, results):
         try:
             hello = await client.call("initialize", {
                 "clientInfo": {"name": "opencode", "version": "canary"},
-                "capabilities": {"callbackKinds": []}}, timeout=args.timeout)
+                "capabilities": {"callbackKinds": [], "disabledNotifications": ["runtime/updated"]}},
+                timeout=args.timeout)
             await client.notify("initialized")
             version = (hello.get("serverInfo") or {}).get("version")
             record("handshake", bool(version), f"protocol 2, Vibe {version}, auth {(hello.get('cliAuthMechanism') or '?')}")
@@ -273,6 +274,25 @@ async def run(args, results):
             record("session/context/inject (content-block list)", True)
         except Exception as e:
             record("session/context/inject (content-block list)", False, str(e))
+
+        # One process serves many sessions in turn. A resume of the session that is already open ignores its new
+        # agentConfig, so the provider opens an ephemeral one in between.
+        try:
+            config = {"cwd": str(cwd), "systemPrompt": "canary two", "approvalPolicy": "auto-approve",
+                      "disabledTools": ["re:.*"], "headless": True}
+            other = await client.call("session/start", {
+                "agentConfig": config, "kind": "ephemeral", "sessionOnly": True, "historyLimit": 1},
+                timeout=max(args.timeout, 45))
+            other_id = ((other.get("state") or {}).get("session") or {}).get("id")
+            back = await client.call("session/resume", {
+                "sessionId": sid, "agentConfig": config, "interruptLeftTurn": True, "historyLimit": 1},
+                timeout=max(args.timeout, 45))
+            back_id = ((back.get("state") or {}).get("session") or {}).get("id")
+            record("one process leaves a session and resumes it",
+                   other_id and other_id != sid and back_id == sid and isinstance(back.get("lastEventId"), int),
+                   f"via {other_id}")
+        except Exception as e:
+            record("one process leaves a session and resumes it", False, str(e))
 
         if args.with_model:
             try:

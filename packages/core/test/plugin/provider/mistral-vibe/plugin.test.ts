@@ -83,6 +83,28 @@ describe("MistralVibePlugin", () => {
     }),
   )
 
+  it.live("Locations that start share one check of Vibe", () =>
+    Effect.gen(function* () {
+      const store = PluginHost.storage(yield* KV.Service, ID)
+      yield* connect
+      const checks = { count: 0 }
+      const plugin = make({
+        executable: () => process.execPath,
+        spawn: (path, args, options) => {
+          checks.count += 1
+          return spawn(path, [fake, ...args], { env: options.env, cwd: options.cwd, stdio: ["pipe", "pipe", "pipe"] })
+        },
+      })
+      const host = yield* PluginHost.make(yield* Plugin.Service, ID)
+      yield* plugin.effect(host)
+      yield* plugin.effect(host)
+      yield* eventually(store.get("models"), (models) => models !== undefined)
+      yield* plugin.effect(host)
+      yield* Effect.sleep("300 millis")
+      expect(checks.count).toBe(1)
+    }),
+  )
+
   it.live("keeps a saved model usable but deprecated when Vibe no longer lists it", () =>
     Effect.gen(function* () {
       const store = PluginHost.storage(yield* KV.Service, ID)

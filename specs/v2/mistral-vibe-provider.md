@@ -61,8 +61,11 @@ opencode's `headerTimeout` and `chunkTimeout` wrap its own fetch, which Vibe nev
 opencode's history is the source of truth; Vibe's session is a cache that must match it before every Vibe turn.
 
 - A step continues the Vibe session only if Vibe has seen every user message but the new one (`userSeen`; a steer counts). Otherwise, such as after an edit, undo or another model's turn, a new Vibe session starts with the history as one `<conversation-checkpoint>` through `session/context/inject`. Keep its wording factual: command-like text was refused as prompt injection.
-- Tool results with no held call to answer (a crash or restart) go the same way, followed by a "continue the task" message.
-- A new system prompt applies on `session/resume` with `interruptLeftTurn: true`. A new model or effort is written to the live session; `resume` rejects a `model` field.
+- Tool results with no held call to answer (a crash, a restart, a stop between steps) are added to the same Vibe session as text, when they belong to the calls of Vibe's last reply (`calls`). Results of another model's calls mean Vibe missed its replies, so the history goes in a new session as above.
+- **Prompt cache.** Adding to a Vibe session keeps Mistral's cache; a new session loses it for the whole conversation. Tools open every request, so they are declared in one fixed order, down to the keys of their schemas: Vibe sorts those keys in a session it resumed but not in one it started. Vibe sends its session ID as `x-affinity`, which survives a resume in another process.
+- A new system prompt applies on `session/resume` with `interruptLeftTurn: true`, but Vibe silently ignores it for the session that is already open. So the provider opens an `ephemeral` session first, which leaves nothing on disk. A new model or effort is written to the live session; `resume` rejects a `model` field.
+- opencode's compaction can leave the same number of user messages, so the start of the history Vibe saw is saved as a hash (`anchor`) next to `userSeen`.
+- A saved Vibe session that is gone (`not_found`) or open in another process (`conflict`) is replaced from opencode's history.
 - **Vibe's automatic compaction cannot be turned off.** The provider raises each model's threshold through `VIBE_MODELS` (a top-level value does not override a model's own; Vibe clamps it under the window). If Vibe compacts anyway, the provider saves that at once and starts a new session from opencode's history. It shows as a `checkpoint` entry, not `session/compacted`.
 
 ### Steps
@@ -75,7 +78,10 @@ After a failed stream Vibe clears the same entry and streams the retry into it, 
 
 ## Processes
 
-- One `vibe-app-server` per opencode session, because a second `session/start` on a connection replaces the first. Each takes about 200 to 250 MB and about 8 s to the first token from cold, so idle ones are kept, pooled and prewarmed (limits in `vibe/session.ts`).
+- A `vibe-app-server` has one session open at a time: a second `session/start` on a connection replaces the first. Each takes about 200 to 250 MB and 5 s of CPU to start, but opening another session in a running one takes 0.3 s. So a busy session has a process of its own, and an idle one's goes to any session that needs the same tools, key and timeouts. All Locations of a server share the processes and one limit (`vibe/session.ts`).
+- Memory grows by about 1 MB per session a process has served. Allocator settings (`MALLOC_ARENA_MAX`, `PYTHONMALLOC`) and Python's (`PYTHONOPTIMIZE`, `PYTHONNODEBUGRANGES`) saved 6 MB at most.
+- `runtime/updated` repeats Vibe's whole configuration (150 KB) every turn and is switched off with the `disabledNotifications` capability. Notifications that carry an `eventId` cannot be.
+- `storage/sessions/delete` keeps a session that any process has open, its own included. The open one needs `session/delete`.
 - Titles, summaries and compactions carry the chat's session ID, so a request-kind header sends them to a separate throwaway process. In the chat's process they would replace its session.
 - Every notification needs `params`, even `{}`, or the server exits. Stdio lines can exceed 64 KB.
 - Processes are stopped by closing stdin, then by recorded PID, never by name: names match the user's own Vibe.
