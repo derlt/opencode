@@ -44,14 +44,16 @@ if (process.env.FAKE_VIBE_TOOLS_LOG)
 // A process offered no tools (a title or summary) has nothing to call, as in the real Vibe
 const noTools = ((handshake.result as Reply | undefined)?.tools as unknown[] | undefined)?.length === 0
 
+// Makes the prompts of this many times the usual size
+const scale = Number(process.env.FAKE_VIBE_TOKENS ?? 1)
 const stats = (calls: number, prompt: number, completion: number) =>
   notify("session/statsUpdated", {
     stats: {
       modelCalls: calls,
-      sessionPromptTokens: prompt,
+      sessionPromptTokens: prompt * scale,
       sessionCompletionTokens: completion,
       sessionCachedTokens: 0,
-      contextTokens: prompt,
+      contextTokens: prompt * scale,
     },
   })
 

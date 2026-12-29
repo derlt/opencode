@@ -28,6 +28,7 @@ const Saved = Schema.Struct({
   calls: Schema.optionalKey(Schema.Array(Schema.String)),
   replaced: Schema.Array(Schema.String),
   compacted: Schema.optionalKey(Schema.Boolean),
+  used: Schema.optionalKey(Schema.Number),
   totals: Schema.optionalKey(
     Schema.Struct({
       modelCalls: Schema.Number,
@@ -38,7 +39,8 @@ const Saved = Schema.Struct({
     }),
   ),
 })
-const savedKey = (sessionID: string) => `session:${sessionID}`
+const SAVED_PREFIX = "session:"
+const savedKey = (sessionID: string) => `${SAVED_PREFIX}${sessionID}`
 
 /** How old a check of Vibe may be for a Location that starts: its model list is saved and changes rarely. */
 const RECENT_CHECK_MS = 60 * 60_000
@@ -102,6 +104,8 @@ export const make = (
         clientVersion: app.version,
         spawn: options.spawn,
         shared,
+        log: (level, message, details) =>
+          void run((level === "warning" ? Effect.logWarning : Effect.logInfo)(message, details)),
         idleMs: minutes(process.env.OPENCODE_VIBE_IDLE_MINUTES),
         maxProcesses: positive(process.env.OPENCODE_VIBE_MAX_PROCESSES),
         store: {
@@ -117,9 +121,23 @@ export const make = (
                 ...(saved.calls === undefined ? {} : { calls: [...saved.calls] }),
                 ...(saved.totals ? { totals: { ...saved.totals } } : {}),
                 ...(saved.compacted === undefined ? {} : { compacted: saved.compacted }),
+                ...(saved.used === undefined ? {} : { used: saved.used }),
               }),
             ),
           remove: (sessionID) => run(ctx.storage.remove(savedKey(sessionID))),
+          list: async () => {
+            const found: { sessionID: string; saved: VibeSessions.Saved }[] = []
+            let after: string | undefined
+            do {
+              const page = await run(ctx.storage.scan({ prefix: SAVED_PREFIX, ...(after ? { after } : {}) }))
+              for (const entry of page.entries) {
+                const saved = Option.getOrUndefined(Schema.decodeUnknownOption(Saved)(entry.value))
+                if (saved) found.push({ sessionID: entry.key.slice(SAVED_PREFIX.length), saved })
+              }
+              after = page.next
+            } while (after)
+            return found
+          },
         },
       })
       yield* Effect.addFinalizer(() => Effect.promise(() => sessions.close()))

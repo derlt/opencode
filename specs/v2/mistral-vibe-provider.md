@@ -29,7 +29,7 @@ Vibe's prompt and built-in schemas add about 4,500 tokens to every request, and 
 
 ### Results
 
-- At about 15,000 characters Vibe swaps a result for an excerpt and tells the model to read a file with tools that are denied, and the model loops. The provider cuts results over 12,000 characters itself and asks for a narrower call.
+- At about 16,000 characters Vibe swaps a result for an excerpt and tells the model to read a file with tools that are denied, and the model loops. It counts the result as JSON, so a line break is two characters and a color code six. The provider cuts results over 15,000 such characters itself and asks for a narrower call.
 - A tool result cannot carry an image: it arrives as base64 text or not at all. opencode's core moves media into a user message after the result, and the provider **steers that message in before answering the held calls**, so Vibe has it at the next model call.
 
 ## Login
@@ -65,6 +65,8 @@ opencode's history is the source of truth; Vibe's session is a cache that must m
 - **Prompt cache.** Adding to a Vibe session keeps Mistral's cache; a new session loses it for the whole conversation. Tools open every request, so they are declared in one fixed order, down to the keys of their schemas: Vibe sorts those keys in a session it resumed but not in one it started. Vibe sends its session ID as `x-affinity`, which survives a resume in another process.
 - A new system prompt applies on `session/resume` with `interruptLeftTurn: true`, but Vibe silently ignores it for the session that is already open. So the provider opens an `ephemeral` session first, which leaves nothing on disk. A new model or effort is written to the live session; `resume` rejects a `model` field.
 - opencode's compaction can leave the same number of user messages, so the start of the history Vibe saw is saved as a hash (`anchor`) next to `userSeen`.
+- Once a day an idle process deletes the Vibe sessions that a resync left behind and those unused for 30 days. A later message starts a new one from opencode's history, without its old reasoning and images.
+- The log has a line for each process start and each rebuilt session with its reason, and a warning when a step soon after another misses the prompt cache.
 - A saved Vibe session that is gone (`not_found`) or open in another process (`conflict`) is replaced from opencode's history.
 - **Vibe's automatic compaction cannot be turned off.** The provider raises each model's threshold through `VIBE_MODELS` (a top-level value does not override a model's own; Vibe clamps it under the window). If Vibe compacts anyway, the provider saves that at once and starts a new session from opencode's history. It shows as a `checkpoint` entry, not `session/compacted`.
 
@@ -89,7 +91,7 @@ After a failed stream Vibe clears the same entry and streams the retry into it, 
 
 ## Versions
 
-`contract.json` holds the minimum and tested Vibe versions, the socket protocol version and the Vibe files worth watching. The probe enforces the minimum only. For a newer release run `scripts/vibe-check.sh`, and raise `testedMax` only after `scripts/vibe-canary.py` passes on it.
+`contract.json` holds the minimum and tested Vibe versions, the socket protocol version and the Vibe files worth watching. The probe enforces the minimum only. For a newer release run `scripts/vibe-check.sh`, and raise `testedMax` only after `scripts/vibe-canary.py` passes on it. The canary also runs Vibe against a fake model on this machine, to check that each request starts with the whole one before it and that the longest result arrives whole.
 
 Tests run the real client against a fake `vibe-app-server`; the fixtures are recordings from 3.2.0.
 

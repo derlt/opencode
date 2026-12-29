@@ -159,7 +159,7 @@ describe("VibeSessions", () => {
       ])
       await manager.run(out.value, new AbortController().signal)
       const text = out.parts.flatMap((part) => (part.type === "text-delta" ? [part.delta] : [])).join("")
-      expect(text.length).toBeLessThan(VibeSessions.MAX_RESULT_CHARS + 200)
+      expect(text.length).toBeLessThan(VibeSessions.MAX_RESULT_JSON_CHARS)
       expect(text).toContain("narrower request")
       expect(text).toContain("END")
       expect(text).toContain("a".repeat(5_000))
@@ -920,6 +920,21 @@ describe("VibeSessions", () => {
     } finally {
       process.off("unhandledRejection", listen)
       await manager.close()
+    }
+  })
+
+  test("a result is measured as JSON, as Vibe does, so line breaks, quotes and color codes count more", () => {
+    const size = (text: string) => JSON.stringify(text).length
+    const plain = "a".repeat(14_900)
+    expect(VibeSessions.fit(plain)).toBe(plain)
+    for (const text of ["\n".repeat(8_100), "\u001b[0m".repeat(2_500), 'x"\n'.repeat(20_000), "é\n".repeat(6_000)]) {
+      const out = VibeSessions.fit(text)
+      expect(size(out)).toBeLessThanOrEqual(VibeSessions.MAX_RESULT_JSON_CHARS)
+      expect(size(out)).toBeGreaterThan(9_000)
+      expect(out).toContain("narrower request")
+      const [, total, shown, omitted] = /has (\d+) characters and only (\d+) are shown, so (\d+)/.exec(out)!.map(Number)
+      expect(total).toBe(text.length)
+      expect(shown! + omitted!).toBe(total!)
     }
   })
 

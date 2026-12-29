@@ -58,10 +58,12 @@ function pool(
     env?: (input: { readonly maxOutputTokens?: number }) => Promise<Record<string, string>>
     extra?: Record<string, string>
     shared?: VibeSessions.Shared
+    log?: VibeSessions.Log
+    stored?: Record<string, VibeSessions.Saved>
   } = {},
 ) {
   const children: ChildProcess[] = []
-  const saved = new Map<string, VibeSessions.Saved>()
+  const saved = new Map<string, VibeSessions.Saved>(Object.entries(options.stored ?? {}))
   const manager = VibeSessions.make({
     executable: () => process.execPath,
     env: async () => ({ ...process.env, FAKE_VIBE_MODE: "ok", ...options.extra }) as Record<string, string>,
@@ -72,6 +74,7 @@ function pool(
       get: async (id) => saved.get(id),
       set: async (id, value) => void saved.set(id, value),
       remove: async (id) => void saved.delete(id),
+      list: async () => [...saved].map(([sessionID, value]) => ({ sessionID, saved: value })),
     },
     spawn: (executable, args, spawnOptions) => {
       const child = spawn(executable, [fake, ...args], {
@@ -421,6 +424,62 @@ describe("Vibe process pool", () => {
       expect(
         children.filter((child) => child.exitCode === null && child.signalCode === null).length,
       ).toBeLessThanOrEqual(2)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("stored Vibe sessions that were replaced or unused for a month are deleted, and no others", async () => {
+    const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "delete.log")
+    const old = Date.now() - 31 * 24 * 60 * 60_000
+    const entry = { userSeen: 1, replaced: [] }
+    const { manager, saved } = pool({
+      extra: { FAKE_VIBE_UNIQUE: "1", FAKE_VIBE_DELETE_LOG: log },
+      stored: {
+        ses_old: { ...entry, vibeSessionId: "old", used: old },
+        ses_fresh: { ...entry, vibeSessionId: "fresh", replaced: ["left"], used: Date.now() },
+        ses_unknown: { ...entry, vibeSessionId: "unknown" },
+        ses_open: { ...entry, userSeen: 0, vibeSessionId: "open", used: old },
+      },
+    })
+    try {
+      await manager.run(request("ses_open", asked).value, signal())
+      await manager.run(request("ses_open", answered).value, signal())
+      await manager.idle("ses_open")
+      await until(() => !saved.has("ses_old") && saved.get("ses_fresh")?.replaced.length === 0)
+      expect(JSON.parse((await Bun.file(log).text()).trim())).toEqual(["old", "left"])
+      expect(saved.get("ses_fresh")?.vibeSessionId).toBe("fresh")
+      expect(saved.get("ses_open")?.vibeSessionId).toBe("open")
+      // From an earlier version, with no time: its month starts now
+      expect(saved.get("ses_unknown")?.used).toBeGreaterThan(old)
+    } finally {
+      await manager.close()
+    }
+  })
+
+  test("a process start, a rebuilt session and a missed prompt cache are logged, without any content", async () => {
+    const lines: { level: string; message: string; details: Record<string, string | number> }[] = []
+    const log: VibeSessions.Log = (level, message, details) => void lines.push({ level, message, details })
+    const { manager } = pool({ log, extra: { FAKE_VIBE_UNIQUE: "1", FAKE_VIBE_TOKENS: "1000" } })
+    try {
+      await manager.run(request("ses_1", asked).value, signal())
+      expect(lines.map((line) => line.message)).toEqual(["Mistral Vibe process started"])
+      // The fake never reports a cached token
+      await manager.run(request("ses_1", answered).value, signal())
+      expect(lines.at(-1)).toMatchObject({
+        level: "warning",
+        message: "Mistral Vibe step missed the prompt cache",
+        details: { sessionID: "ses_1", input: 120_000, cached: 0, previous: 100_000 },
+      })
+      await manager.idle("ses_1")
+      await manager.run(request("ses_1", [system, user("Something else")]).value, signal())
+      expect(lines).toHaveLength(3)
+      expect(lines.at(-1)).toMatchObject({
+        level: "info",
+        message: "Mistral Vibe session rebuilt from history",
+        details: { sessionID: "ses_1", reason: "the history was compacted or edited" },
+      })
+      expect(JSON.stringify(lines)).not.toContain("alpha")
     } finally {
       await manager.close()
     }

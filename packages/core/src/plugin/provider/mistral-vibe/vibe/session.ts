@@ -32,14 +32,28 @@ export const MAX_PROCESSES = 6
 const MAX_WARM = 2
 
 /**
- * Vibe saves a tool result of about 15,000 characters or more to a file and shows the model a 9,000-character excerpt
+ * Vibe saves a tool result of about 16,000 characters or more to a file and shows the model a 9,000-character excerpt
  * with instructions to read the file with `read_file` or `jq`, which are denied here. The model then loops: it tried
  * the denied tools and called the opencode tool again, sometimes four times at once, for 43 model calls. The
  * limit is fixed in Vibe. So opencode cuts a long result itself, below the limit, with guidance that works here.
+ * Vibe counts the result as JSON, where a line break or a quote is two characters and a color code six.
  */
-export const MAX_RESULT_CHARS = 12_000
+export const MAX_RESULT_JSON_CHARS = 15_000
 const KEEP_HEAD = 8_000
 const KEEP_TAIL = 3_000
+/** What the head and tail may take as JSON. The note between them needs the rest. */
+const KEEP_HEAD_JSON = 10_000
+const KEEP_TAIL_JSON = 4_000
+/**
+ * A Vibe session holds the whole conversation on disk, on top of opencode's own copy. Its use is the prompt cache, long
+ * gone after this time, so it is deleted and a later message starts a new one from opencode's history.
+ */
+const EXPIRE_MS = 30 * 24 * 60 * 60_000
+const SWEEP_EVERY_MS = 24 * 60 * 60_000
+/** A step this soon after the last one should find that one's prompt in the cache. */
+const CACHE_EXPECTED_MS = 5 * 60_000
+/** Smaller prompts lose too little to warn about. */
+const CACHE_WORTH_TOKENS = 20_000
 const INTERRUPT_WAIT_MS = 10_000
 const CONTINUE: readonly Block[] = [
   { type: "text", text: "Continue the task from where the conversation above left off." },
@@ -80,13 +94,20 @@ export interface Saved {
   readonly totals?: ConvertVibeStream.Totals
   /** Vibe compacted its own history, so its session no longer matches opencode's and must not be continued. */
   readonly compacted?: boolean
+  /** When it was last saved, in milliseconds. */
+  readonly used?: number
 }
 
 export interface Store {
   readonly get: (sessionID: string) => Promise<Saved | undefined>
   readonly set: (sessionID: string, saved: Saved) => Promise<void>
   readonly remove: (sessionID: string) => Promise<void>
+  /** Every saved session, for the cleanup. */
+  readonly list?: () => Promise<readonly { readonly sessionID: string; readonly saved: Saved }[]>
 }
+
+/** What costs time or tokens and shows nowhere else. Never carries keys, prompts or results. */
+export type Log = (level: "info" | "warning", message: string, details: Record<string, string | number>) => void
 
 /** A title, summary or compaction: standalone, with no tools, never part of the chat's Vibe session. */
 export interface UtilityRequest {
@@ -115,6 +136,7 @@ export interface Dependencies {
   readonly maxProcesses?: number
   /** Passed to every manager of the same server, so they share processes and one limit. */
   readonly shared?: Shared
+  readonly log?: Log
 }
 
 /** The processes of all managers in one server: each Location has its own manager, but memory is one. */
@@ -122,12 +144,15 @@ export interface Shared {
   readonly members: Set<Member>
   /** Counts process uses, so the pool stops the oldest idle one. */
   ticks: number
+  /** When stored Vibe sessions were last cleaned up. */
+  swept?: number
 }
 
 export const shared = (): Shared => ({ members: new Set(), ticks: 0 })
 
 interface Member {
   readonly count: () => number
+  readonly knows: (sessionID: string) => boolean
   readonly spares: () => Spare[]
 }
 
@@ -210,6 +235,8 @@ interface Live {
   totals: ConvertVibeStream.Totals
   watermark: number
   timer?: ReturnType<typeof setTimeout>
+  /** The last model call, whose prompt the next one should find in the cache. */
+  last?: { readonly at: number; readonly model: string; readonly input: number }
   /** When the session last used its process, as a tick of `Shared`. */
   used: number
   // One step at a time per opencode session
@@ -268,6 +295,7 @@ export function make(deps: Dependencies): Interface {
           replaced: state.replaced,
           totals: state.totals,
           compacted: state.compacted,
+          used: Date.now(),
         })
       : Promise.resolve()
 
@@ -301,6 +329,7 @@ export function make(deps: Dependencies): Interface {
 
   const member: Member = {
     count: () => [...lives.values()].filter((state) => state.process).length + warm.length + starting + detached,
+    knows: (sessionID) => lives.has(sessionID),
     spares: () => [
       ...warm.map((item) => ({
         process: item.process,
@@ -379,6 +408,7 @@ export function make(deps: Dependencies): Interface {
     try {
       const executable = deps.executable()
       if (!executable) throw new Error("Vibe is not installed. Install it with `uv tool install mistral-vibe`.")
+      const began = Date.now()
       const process = await VibeProcess.start({
         executable,
         env: await deps.env({
@@ -391,7 +421,16 @@ export function make(deps: Dependencies): Interface {
         clientVersion: deps.clientVersion,
         spawn: deps.spawn,
       })
-      if (!closed) return process
+      if (!closed) {
+        deps.log?.("info", "Mistral Vibe process started", {
+          pid: process.pid ?? 0,
+          ms: Date.now() - began,
+          tools: launch.tools.length,
+          // `starting` still counts this one
+          running: liveProcesses(),
+        })
+        return process
+      }
       await process.stop()
       throw new Error("opencode is closing")
     } finally {
@@ -489,7 +528,7 @@ export function make(deps: Dependencies): Interface {
     const blocks = continuing
       ? tail.users.flatMap((message) => message.blocks)
       : await openSession(state, process, request, system, tail, {
-          unseen: state.compacted ? undefined : unseenInput(state, tail),
+          unseen: state.compacted ? "Vibe compacted its session" : unseenInput(state, tail),
           resumed,
           orphaned,
         })
@@ -579,6 +618,7 @@ export function make(deps: Dependencies): Interface {
       signal.removeEventListener("abort", interrupt)
     })
 
+    checkCache(request, state, convert.totals())
     state.totals = convert.totals()
     state.watermark = convert.watermark()
     if (finished === "tool-calls") {
@@ -588,6 +628,27 @@ export function make(deps: Dependencies): Interface {
     await save(request.sessionID, state)
     if (finished === "turn") state.turnId = undefined
     if (finished === "bypassed") await stopProcess(state)
+  }
+
+  // A lost prompt cache shows only as a slow and expensive step, so say it
+  const checkCache = (request: Request, state: Live, totals: ConvertVibeStream.Totals) => {
+    // An interrupted step reports no usage, and several calls in one step cannot be told apart
+    if (totals.modelCalls - state.totals.modelCalls !== 1) return
+    const usage = ConvertVibeStream.usage(state.totals, totals).inputTokens
+    const input = usage.total ?? 0
+    const cached = usage.cacheRead ?? 0
+    const last = state.last
+    state.last = { at: Date.now(), model: request.model, input }
+    if (!last || last.model !== request.model || last.input < CACHE_WORTH_TOKENS) return
+    if (Date.now() - last.at > CACHE_EXPECTED_MS || cached >= last.input / 2) return
+    deps.log?.("warning", "Mistral Vibe step missed the prompt cache", {
+      sessionID: request.sessionID,
+      model: request.model,
+      input,
+      cached,
+      previous: last.input,
+      secondsSince: Math.round((Date.now() - last.at) / 1000),
+    })
   }
 
   // A session without a process gets an idle one that was started with the same tools, key and timeouts, else a new one
@@ -646,10 +707,12 @@ export function make(deps: Dependencies): Interface {
     request: Request,
     system: string,
     tail: Tail,
-    options: { readonly unseen?: readonly Block[]; readonly resumed: boolean; readonly orphaned: boolean },
+    // `unseen` as text says why the saved Vibe session cannot go on
+    options: { readonly unseen: readonly Block[] | string; readonly resumed: boolean; readonly orphaned: boolean },
   ): Promise<readonly Block[]> => {
-    const matches = options.unseen !== undefined && state.vibeSessionId !== undefined
-    if (matches && !options.resumed && state.system === system) return options.unseen
+    const unseen = options.unseen
+    const matches = typeof unseen !== "string" && state.vibeSessionId !== undefined
+    if (matches && !options.resumed && state.system === system) return unseen
     state.system = undefined
     if (matches) {
       // Vibe ignores the `agentConfig` of a resume for the session that is already open, so the new system prompt would
@@ -686,10 +749,16 @@ export function make(deps: Dependencies): Interface {
         // The resumed session runs the model it was last given, which this process does not know
         state.model = undefined
         state.system = system
-        return options.unseen
+        return unseen
       }
     }
-    if (state.vibeSessionId) state.replaced.push(state.vibeSessionId)
+    if (state.vibeSessionId) {
+      state.replaced.push(state.vibeSessionId)
+      deps.log?.("info", "Mistral Vibe session rebuilt from history", {
+        sessionID: request.sessionID,
+        reason: typeof unseen === "string" ? unseen : "Vibe no longer has the session, or another process holds it",
+      })
+    }
     const started = await process.rpc.request("session/start", {
       agentConfig: agentConfig(system, process),
       model: request.model,
@@ -707,6 +776,7 @@ export function make(deps: Dependencies): Interface {
     state.calls = []
     state.answered = false
     state.compacted = false
+    state.last = undefined
     state.totals = ConvertVibeStream.EMPTY_TOTALS
     state.watermark = 0
     const earlier = checkpoint(request.prompt, options.orphaned ? request.prompt.length : tail.start)
@@ -752,10 +822,39 @@ export function make(deps: Dependencies): Interface {
   // A resync left these behind and nothing opens them again. Each holds the whole conversation on disk.
   const pruneReplaced = async (sessionID: string, state: Live) => {
     if (state.replaced.length === 0 || !state.process) return
-    const result = await state.process.rpc.request("storage/sessions/delete", { sessionIds: state.replaced })
-    const removed = new Set(Array.isArray(result.removed) ? result.removed : [])
-    state.replaced = state.replaced.filter((id) => !removed.has(id))
-    if (removed.size > 0) await save(sessionID, state)
+    const gone = await deleteStored(state.process, state.replaced)
+    state.replaced = state.replaced.filter((id) => !gone.has(id))
+    if (gone.size > 0) await save(sessionID, state)
+  }
+
+  // Once a day, the leftovers of sessions nobody has opened since opencode started: Vibe sessions that a resync
+  // replaced and no idle process was there to delete, and those unused for a long time.
+  const sweep = async (process: VibeProcess.Interface) => {
+    const now = Date.now()
+    if (!deps.store.list || (pool.swept !== undefined && now - pool.swept < SWEEP_EVERY_MS)) return
+    pool.swept = now
+    const open = (sessionID: string) => [...pool.members].some((item) => item.knows(sessionID))
+    const stored = (await deps.store.list()).filter((item) => !open(item.sessionID))
+    // Saved by an earlier version, without a time: it counts from now
+    for (const item of stored)
+      if (item.saved.used === undefined && !open(item.sessionID))
+        await deps.store.set(item.sessionID, { ...item.saved, used: now })
+    const expired = (saved: Saved) => saved.used !== undefined && now - saved.used > EXPIRE_MS
+    const ids = stored.flatMap((item) => [
+      ...item.saved.replaced,
+      ...(expired(item.saved) ? [item.saved.vibeSessionId] : []),
+    ])
+    if (ids.length === 0) return
+    const gone = await deleteStored(process, ids)
+    for (const item of stored) {
+      // It may have been opened meanwhile, and then what was read is old
+      if (open(item.sessionID)) continue
+      const replaced = item.saved.replaced.filter((id) => !gone.has(id))
+      if (gone.has(item.saved.vibeSessionId) && replaced.length === 0) await deps.store.remove(item.sessionID)
+      else if (replaced.length < item.saved.replaced.length)
+        await deps.store.set(item.sessionID, { ...item.saved, used: item.saved.used ?? now, replaced })
+    }
+    deps.log?.("info", "Mistral Vibe deleted old stored sessions", { deleted: gone.size, asked: ids.length })
   }
 
   const idle = async (sessionID: string) => {
@@ -765,7 +864,10 @@ export function make(deps: Dependencies): Interface {
       await releaseHeld(state, "interrupted")
       state.used = ++pool.ticks
       await pruneReplaced(sessionID, state).catch(() => undefined)
-      if (state.process) armTimer(sessionID, state)
+      if (!state.process) return
+      armTimer(sessionID, state)
+      // Not awaited: the session's next step must not wait for it
+      void sweep(state.process).catch(() => undefined)
     })
   }
 
@@ -925,6 +1027,16 @@ export function make(deps: Dependencies): Interface {
   }
 }
 
+/** Deletes Vibe sessions from its disk. Returns those that are gone, which includes any that already were. */
+async function deleteStored(process: VibeProcess.Interface, sessionIds: readonly string[]) {
+  const result = await process.rpc.request("storage/sessions/delete", { sessionIds })
+  const kept = Array.isArray(result.kept) ? (result.kept as { id?: unknown; reason?: unknown }[]) : []
+  return new Set<unknown>([
+    ...(Array.isArray(result.removed) ? result.removed : []),
+    ...kept.filter((item) => item.reason === "not_found").map((item) => item.id),
+  ])
+}
+
 function processKey(launch: Launch) {
   return fingerprint({ tools: launch.tools, key: launch.apiKey, timeouts: launch.timeouts })
 }
@@ -1000,18 +1112,19 @@ function analyze(prompt: LanguageModelV3Prompt): Tail {
   }
 }
 
-// What the saved Vibe session still lacks, or undefined when it is not a part of opencode's history. Adding to it keeps
+// What the saved Vibe session still lacks, or as text why it is not a part of opencode's history. Adding to it keeps
 // the prompt cache, which a new session loses for the whole conversation.
 // Several user messages can wait at once (queued while a step ran), and the first of them may already be in Vibe's
 // history from a Vibe turn that was interrupted.
 function unseenInput(
   state: Pick<Live, "userSeen" | "anchor" | "calls" | "answered">,
   tail: Tail,
-): readonly Block[] | undefined {
+): readonly Block[] | string {
   // Nothing saved by an earlier version to compare with
-  if (state.anchor !== undefined && state.anchor !== tail.anchor) return undefined
+  if (state.anchor !== undefined && state.anchor !== tail.anchor) return "the history was compacted or edited"
   const skip = state.userSeen - (tail.userCount - tail.users.length)
-  if (skip < 0 || skip > tail.users.length) return undefined
+  if (skip < 0) return "Vibe missed earlier messages"
+  if (skip > tail.users.length) return "messages were removed from the history"
   const users = tail.users.slice(skip).flatMap((message) => message.blocks)
 
   // Calls that ended without their results: the process died, opencode restarted, or it was stopped before the next
@@ -1020,8 +1133,8 @@ function unseenInput(
   const own = tail.results.length > 0 && tail.results.every((result) => calls.has(result.toolCallId))
   const missing = state.answered && own ? [] : tail.results.filter((result) => !result.error || users.length === 0)
   // Another model made these calls, so its replies are missing too
-  if (missing.length > 0 && !own) return undefined
-  if (users.length === 0 && !own) return undefined
+  if (missing.length > 0 && !own) return "another model made the last tool calls"
+  if (users.length === 0 && !own) return "the last step is tried again"
   if (missing.length === 0) return users
   return [
     {
@@ -1082,15 +1195,29 @@ function render(output: LanguageModelV3ToolResultOutput): { text: string; error:
 
 /** Also replaces halves of a surrogate pair, from the cut or from the tool: Vibe cannot encode one as UTF-8. */
 export function fit(text: string) {
-  if (text.length <= MAX_RESULT_CHARS) return text.toWellFormed()
-  const omitted = text.length - KEEP_HEAD - KEEP_TAIL
+  if (text.length <= MAX_RESULT_JSON_CHARS && jsonChars(text) <= MAX_RESULT_JSON_CHARS) return text.toWellFormed()
+  const head = shrink(text.slice(0, KEEP_HEAD), KEEP_HEAD_JSON, (part, size) => part.slice(0, size))
+  // Not the end of the head again, when it is a short text full of escapes
+  const tail = shrink(text.slice(Math.max(head.length, text.length - KEEP_TAIL)), KEEP_TAIL_JSON, (part, size) =>
+    part.slice(part.length - size),
+  )
+  const shown = head.length + tail.length
   return [
-    text.slice(0, KEEP_HEAD),
-    `[opencode: this result has ${text.length} characters and only ${KEEP_HEAD + KEEP_TAIL} are shown, so ${omitted} characters in the middle are omitted. The rest cannot be read from a file here. To see it, call the tool again with a narrower request: a line range, a search pattern, or a command that prints less.]`,
-    text.slice(text.length - KEEP_TAIL),
+    head,
+    `[opencode: this result has ${text.length} characters and only ${shown} are shown, so ${text.length - shown} characters in the middle are omitted. The rest cannot be read from a file here. To see it, call the tool again with a narrower request: a line range, a search pattern, or a command that prints less.]`,
+    tail,
   ]
     .join("\n")
     .toWellFormed()
+}
+
+function jsonChars(text: string) {
+  return JSON.stringify(text.toWellFormed()).length
+}
+
+function shrink(text: string, limit: number, cut: (text: string, size: number) => string): string {
+  const size = jsonChars(text)
+  return size <= limit ? text : shrink(cut(text, Math.floor((text.length * limit) / size)), limit, cut)
 }
 
 function covers(results: Tail["results"], held: ReadonlyMap<string, unknown>) {

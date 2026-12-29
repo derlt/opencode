@@ -4,7 +4,8 @@
 Starts `<vibe-app-server> --agent-socket SOCK` exactly as
 packages/core/src/plugin/provider/mistral-vibe/vibe/process.ts does, serves
 opencode's real tool names on the socket, and checks the calls the provider
-makes. No model call unless --with-model.
+makes. No model call unless --with-model. A second process talks to a fake model
+on this machine, to compare the requests Vibe sends it.
 
 It never prints the API key. Exit code 0 means every required check passed.
 """
@@ -34,6 +35,14 @@ TOOLS = [
         ("shell", "Run a shell command."),
         ("load_skill", "Load a skill."),
     ]
+]
+
+# With parameters, and with their keys in the order the provider declares them: Vibe sorts the keys of a session it
+# resumed but not of one it started
+SORTED_TOOLS = [
+    {**tool, "inputSchema": {"additionalProperties": False, "properties": {
+        "path": {"description": "Where", "type": "string"}}, "type": "object"}}
+    for tool in sorted(TOOLS, key=lambda tool: tool["name"])
 ]
 
 ENV_OFF = {
@@ -117,6 +126,145 @@ class Client:
                     self.waiters.remove((pred, fut))
 
 
+class FakeModel:
+    """An OpenAI-style endpoint that keeps every request. It calls opencode.read when asked to, else says ok."""
+
+    def __init__(self):
+        self.requests = []
+
+    async def serve(self, reader, writer):
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+            length = next((int(line.split(":", 1)[1]) for line in head.split("\r\n")
+                           if line.lower().startswith("content-length:")), 0)
+            raw = await reader.readexactly(length)
+            if "/chat/completions" not in head.split("\r\n", 1)[0]:
+                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            body = json.loads(raw)
+            self.requests.append(body)
+            last = body["messages"][-1]
+            name = next((t["function"]["name"] for t in body.get("tools") or []
+                         if t["function"]["name"].endswith("read") and "opencode" in t["function"]["name"]), "read")
+            if last["role"] == "user" and "USE TOOL" in json.dumps(last["content"]):
+                delta = {"role": "assistant", "content": "", "tool_calls": [
+                    {"index": 0, "id": f"call{len(self.requests):05d}", "type": "function",
+                     "function": {"name": name, "arguments": "{}"}}]}
+                reason = "tool_calls"
+            else:
+                delta, reason = {"role": "assistant", "content": "ok"}, "stop"
+            chunk = {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": body.get("model"),
+                     "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+                     "usage": {"prompt_tokens": 100, "completion_tokens": 1, "total_tokens": 101}}
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                         + f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+
+# The longest results the provider passes on: 15,000 characters as JSON (MAX_RESULT_JSON_CHARS in vibe/session.ts)
+LONG_RESULTS = {"plain": "a" * 14_990, "line breaks": "\n" * 7_490, "color codes": "\x1b" * 2_490,
+                "wide letters": "é" * 14_990}
+
+
+async def check_requests(args, record):
+    """Mistral caches a request up to the first byte that differs from an earlier one, so each request of a session
+    must start with the whole one before it, also after the process served another session."""
+    name = "requests keep their prefix, so the prompt cache holds"
+    tmp = Path(tempfile.mkdtemp(prefix="vibe-canary-", dir=args.tmp))
+    model, results = FakeModel(), ["short"]
+    http = await asyncio.start_server(model.serve, "127.0.0.1", 0)
+    port = http.sockets[0].getsockname()[1]
+
+    async def on_conn(reader, writer):
+        try:
+            req = json.loads(await reader.readline())
+            result = ({"protocolVersion": 2, "tools": SORTED_TOOLS, "toolTimeoutSeconds": 86400}
+                      if req.get("method") == "agent/initialize" else {"output": results[0]})
+            writer.write((json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}) + "\n").encode())
+            await writer.drain()
+        finally:
+            writer.close()
+
+    sock = await asyncio.start_unix_server(on_conn, path=str(tmp / "s"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VIBE_") and k != "MISTRAL_API_KEY"}
+    env.update(ENV_OFF, VIBE_HOME=str(tmp), MISTRAL_API_KEY="fake", VIBE_DISABLED_SKILLS='["*"]',
+               VIBE_SESSION_LOGGING__GENERATE_TITLES="false",
+               VIBE_PROVIDERS=json.dumps([{"name": "mistral", "api_base": f"http://127.0.0.1:{port}/v1",
+                                           "api_key_env_var": "MISTRAL_API_KEY", "backend": "mistral"}]))
+    proc = await asyncio.create_subprocess_exec(
+        args.binary, "--agent-socket", str(tmp / "s"), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, env=env, cwd=str(tmp), limit=64 * 1024 * 1024)
+    client = Client(proc, [], [])
+    read_task = asyncio.create_task(client.read_stdout())
+    config = {"cwd": str(tmp), "systemPrompt": "canary", "approvalPolicy": "auto-approve",
+              "disabledTools": ["re:.*"], "headless": True}
+    wait = max(args.timeout, 45)
+
+    async def start():
+        out = await client.call("session/start", {"agentConfig": config, "sessionOnly": True, "historyLimit": 1}, wait)
+        return out["state"]["session"]["id"]
+
+    async def turn(sid, text):
+        since = len(model.requests)
+        out = await client.call("turn/start", {"sessionId": sid, "message": [{"type": "text", "text": text}]}, wait)
+        done = await client.wait_for(lambda m: m.get("method") == "turn/completed"
+                                     and m["params"]["turn"]["id"] == out["turn"]["id"], wait)
+        if done["params"]["turn"].get("status") != "completed":
+            raise RuntimeError(f"turn {json.dumps(done['params']['turn'])[:300]}")
+        return model.requests[since:]
+
+    def difference(before, after):
+        if json.dumps(before.get("tools")) != json.dumps(after.get("tools")):
+            return "the tools changed"
+        for i, message in enumerate(before["messages"]):
+            if i >= len(after["messages"]) or json.dumps(message) != json.dumps(after["messages"][i]):
+                return f"message {i} ({message['role']}) changed"
+        return None
+
+    try:
+        await client.call("initialize", {"clientInfo": {"name": "opencode", "version": "canary"},
+                                         "capabilities": {"callbackKinds": []}}, wait)
+        await client.notify("initialized")
+        first = await start()
+        seen = [("first message", r) for r in await turn(first, "USE TOOL one")]
+        seen += [("next message", r) for r in await turn(first, "two")]
+        other = await turn(await start(), "other session")
+        await client.call("session/resume", {"sessionId": first, "agentConfig": config, "interruptLeftTurn": True,
+                                             "historyLimit": 1}, wait)
+        seen += [("back after another session", r) for r in await turn(first, "USE TOOL three")]
+        broken = [f"{label}: {why}" for (_, a), (label, b) in zip(seen, seen[1:]) if (why := difference(a, b))]
+        if json.dumps(other[0].get("tools")) != json.dumps(seen[0][1].get("tools")):
+            broken.append("another session has other tools")
+        record(name, len(seen) >= 5 and not broken, "; ".join(broken) or f"{len(seen)} requests compared")
+
+        cut = []
+        for kind, text in LONG_RESULTS.items():
+            results[0] = text
+            sent = (await turn(first, f"USE TOOL {kind}"))[-1]["messages"][-1]
+            content = sent["content"] if isinstance(sent["content"], str) else json.dumps(sent["content"])
+            # Vibe writes the result as text or as JSON, with letters escaped or not
+            if not any(form in content for form in (text, json.dumps(text)[1:-1],
+                                                    json.dumps(text, ensure_ascii=False)[1:-1])):
+                cut.append(kind)
+        record("the longest result the provider sends arrives whole", not cut, ", ".join(cut) and f"cut: {', '.join(cut)}")
+    except Exception as e:
+        record(name, False, f"{type(e).__name__} {e}")
+    finally:
+        try:
+            proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), 20)
+        except Exception:
+            proc.kill()
+        read_task.cancel()
+        sock.close()
+        http.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def run(args, results):
     def record(name, ok, detail=""):
         results.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -124,6 +272,11 @@ async def run(args, results):
         print(f"  {mark} {name}" + (f" — {detail}" if detail else ""),
               file=sys.stderr if args.json else sys.stdout)
 
+    await check_calls(args, results, record)
+    await check_requests(args, record)
+
+
+async def check_calls(args, results, record):
     print(f"canary {args.expect or '?'} ({args.binary})",
           file=sys.stderr if args.json else sys.stdout)
     tmp = Path(tempfile.mkdtemp(prefix="vibe-canary-", dir=args.tmp))
