@@ -26,10 +26,10 @@ concurrency:
 env:
   UPSTREAM_URL: https://github.com/anomalyco/opencode.git
   FEATURE_BRANCH: mistral-vibe
-  # The feature branch was cut from the v2.4.5 release commit. Only commits after it are the Vibe series; it is
+  # The feature branch was last rebased onto the v2.7.0 release commit. Only commits after it are the Vibe series; it is
   # replayed onto each release tag so the result is the tag plus those commits, with no merge commit and no
   # version-bump conflicts.
-  SERIES_BASE: 891bb1ba27226896e237752663fa4d9e5067ed1d
+  SERIES_BASE: 0bca64a044e2313bc4120aabb9b7eef995dcee1c
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
 
