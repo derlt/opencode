@@ -1,5 +1,14 @@
 export * as VibeEnv from "./env.js"
 
+/**
+ * Stands where an API key would for a Mistral account sign-in, whose tokens Vibe keeps itself. It reaches Vibe's
+ * environment as the account sign-in flag, never as a key.
+ */
+export const ACCOUNT = "vibe-account"
+
+/** Set only for account sign-in. An inherited one is dropped with the other `VIBE_*` variables. */
+export const ACCOUNT_FLAG = "VIBE_CLI_OIDC_ENABLED"
+
 export interface Options {
   /** The private VIBE_HOME opencode owns. */
   readonly home: string
@@ -45,7 +54,12 @@ export function make(options: Options): Record<string, string> {
     VIBE_ENABLE_AUTO_UPDATE: "false",
     VIBE_ENABLE_NOTIFICATIONS: "false",
     VIBE_KEEP_AWAKE: "false",
-    ...(options.apiKey ? { MISTRAL_API_KEY: options.apiKey } : {}),
+    // Vibe refuses a key when account sign-in is on, so the two never mix in one process
+    ...(options.apiKey === ACCOUNT
+      ? { [ACCOUNT_FLAG]: "1" }
+      : options.apiKey
+        ? { MISTRAL_API_KEY: options.apiKey }
+        : {}),
     ...(options.headerTimeoutSeconds === undefined ? {} : { VIBE_API_TIMEOUT: String(options.headerTimeoutSeconds) }),
     ...(options.chunkTimeoutSeconds === undefined
       ? {}

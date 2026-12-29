@@ -467,6 +467,26 @@ describe("VibeSessions", () => {
     }
   })
 
+  test("an image a tool returned reaches Vibe before the tool result does", async () => {
+    const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "order.log")
+    process.env.FAKE_VIBE_LOG = log
+    const manager = sessions(memoryStore().store)
+    try {
+      await manager.run(request("ses_image", asked).value, new AbortController().signal)
+      // How opencode hands over a tool's image: in a user message after the tool message
+      const image: LanguageModelV3Prompt = [
+        ...answered,
+        { role: "user", content: [{ type: "file", mediaType: "image/png", data: "aGk=" }] },
+      ]
+      await manager.run(request("ses_image", image).value, new AbortController().signal)
+      const lines = (await Bun.file(log).text()).trim().split("\n")
+      expect(lines.filter((line) => line === "steer" || line === "answered")).toEqual(["steer", "answered"])
+    } finally {
+      delete process.env.FAKE_VIBE_LOG
+      await manager.close()
+    }
+  })
+
   test("usage totals survive a restart, so the first step after it does not count the whole session again", async () => {
     const { store, saved } = memoryStore()
     const first = sessions(store)

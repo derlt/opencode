@@ -51,6 +51,13 @@ const stats = (calls: number, prompt: number, completion: number) =>
   })
 
 let turns = 0
+let polls = 0
+// Set by the provider for account sign-in only
+const account = process.env.VIBE_CLI_OIDC_ENABLED === "1"
+// Recorded for tests: the fake is a separate process, so a file is the only way out
+const log = (line: string) => {
+  if (process.env.FAKE_VIBE_LOG) appendFileSync(process.env.FAKE_VIBE_LOG, line + "\n")
+}
 let activeModel = "none"
 let lastBlocks = ""
 // Like the real server: no session method works until a session is started or resumed on this connection
@@ -60,7 +67,29 @@ lines.on("line", async (line) => {
   const message = JSON.parse(line) as { id?: number; method: string; params: Reply }
   if (message.id === undefined) return
   const reply = (result: Reply) => write({ jsonrpc: "2.0", id: message.id, result })
-  if (message.method === "initialize") return reply({ serverInfo: { version: "3.2.0" }, cliAuthMechanism: "api_key" })
+  if (message.method === "initialize") {
+    const entrypoint = (message.params.clientInfo as Reply).entrypoint
+    log(`initialize ${String(entrypoint)}`)
+    // The real server lends the account sign-in only to its own entrypoints
+    const oidc = account && entrypoint === "programmatic" && mode !== "no-account"
+    return reply({ serverInfo: { version: "3.2.0" }, cliAuthMechanism: oidc ? "oidc" : "api_key" })
+  }
+  if (message.method === "setup/oidc-start") return reply({ attemptId: "attempt-1", flow: message.params.flow })
+  if (message.method === "setup/oidc-poll") {
+    polls += 1
+    // As recorded: the code is not there on the first poll
+    if (polls === 1) return reply({ status: "waiting" })
+    if (polls < 4)
+      return reply({
+        status: "waiting",
+        verificationUri: "https://auth.example/verify",
+        verificationUriComplete: "https://auth.example/verify?user_code=ABCD",
+        userCode: "ABCD",
+        expiresIn: 600,
+      })
+    if (mode === "sign-in-failed") return reply({ status: "failed", detail: "The sign-in was denied" })
+    return reply({ status: "completed" })
+  }
   if (message.method === "config/read") {
     const models = [
       {
@@ -82,8 +111,14 @@ lines.on("line", async (line) => {
     ]
     // Like the real Vibe, which lists only its built-in models until it has an account's API key (recorded: 2 models
     // without a key, 6 with one)
-    return reply({ config: { models: process.env.MISTRAL_API_KEY ? models : models.slice(0, 1) } })
+    return reply({ config: { models: process.env.MISTRAL_API_KEY || account ? models : models.slice(0, 1) } })
   }
+  if (message.method === "session/start" && mode === "signed-out")
+    return write({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: { code: "unauthorized", message: "Missing MISTRAL_API_KEY environment variable for mistral provider" },
+    })
   if (message.method === "session/start") {
     attached = true
     activeModel = String(message.params.model ?? "default")
@@ -123,6 +158,7 @@ lines.on("line", async (line) => {
       })
     return reply({ entries: [] })
   }
+  if (message.method === "turn/steer") log("steer")
   if (message.method === "turn/interrupt" || message.method === "turn/steer" || message.method === "session/delete")
     return reply({})
   if (!attached && ["turn/start", "config/model/write", "session/context/inject"].includes(message.method))
@@ -176,6 +212,7 @@ lines.on("line", async (line) => {
         caller: { sessionId: "sess-1" },
       },
     })
+    log("answered")
     const result = answer.result as Reply | undefined
     const output = result?.error ? `error: ${String((result.error as Reply).message)}` : result?.output
     notify("history/entryUpdated", {

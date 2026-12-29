@@ -2,6 +2,7 @@ export * as VibeProcess from "./process.js"
 
 import { spawn } from "node:child_process"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
+import { VibeEnv } from "./env.js"
 import { VibeRpc } from "./rpc.js"
 import { VibeSocket } from "./socket.js"
 
@@ -101,10 +102,22 @@ export async function start(options: Options): Promise<Interface> {
   }
   const handshake = await socket.ready
 
+  // Vibe lends the account sign-in only to its own entrypoints; any other client stays on the API key path
+  const account = options.env[VibeEnv.ACCOUNT_FLAG] === "1"
   const info = await rpc
     .request("initialize", {
-      clientInfo: { name: "opencode", version: options.clientVersion },
+      clientInfo: {
+        name: "opencode",
+        version: options.clientVersion,
+        ...(account ? { entrypoint: "programmatic" } : {}),
+      },
       capabilities: { callbackKinds: [] },
+    })
+    .then((result) => {
+      // Never run on an API key in place of the account the user picked
+      if (account && result.cliAuthMechanism !== "oidc")
+        throw new Error("This Vibe did not use the Mistral account sign-in. Update Vibe or connect with an API key.")
+      return result
     })
     .catch(async (error: unknown) => {
       await stop()
@@ -114,7 +127,22 @@ export async function start(options: Options): Promise<Interface> {
 
   return {
     pid,
-    rpc,
+    // Vibe reports a missing sign-in as a missing API key, which would send the user the wrong way
+    rpc: account
+      ? {
+          ...rpc,
+          request: (method, params) =>
+            rpc.request(method, params).catch((error: unknown) => {
+              if (error instanceof VibeRpc.Error && error.code === "unauthorized")
+                throw new VibeRpc.Error(
+                  error.code,
+                  "Not signed in to your Mistral account. Connect Mistral Vibe again to sign in.",
+                  error.data,
+                )
+              throw error
+            }),
+        }
+      : rpc,
     vibeVersion: handshake.vibeVersion,
     info,
     onCall: (next) => {

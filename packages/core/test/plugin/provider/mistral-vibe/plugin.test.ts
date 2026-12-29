@@ -97,6 +97,23 @@ describe("MistralVibePlugin", () => {
     }),
   )
 
+  it.live("signs in to a Mistral account with a device code and lists models with it", () =>
+    Effect.gen(function* () {
+      yield* addPlugin()
+      const integrations = yield* Integration.Service
+      const attempt = yield* integrations.oauth.connect({
+        integrationID,
+        methodID: Integration.MethodID.make("account"),
+      })
+      expect(attempt.instructions).toContain("enter code: ABCD")
+
+      const models = yield* eventually(vibeModels, (models) => models.length > 0)
+      expect(models).toHaveLength(2)
+      const credentials = yield* (yield* Credential.Service).list(integrationID)
+      expect(credentials[0]?.value).toMatchObject({ type: "oauth", methodID: "account", access: "vibe-account" })
+    }),
+  )
+
   it.live("reports a missing Vibe on the connection", () =>
     Effect.gen(function* () {
       yield* addPlugin(() => undefined)

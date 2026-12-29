@@ -88,6 +88,7 @@ export const register = Effect.fn("VibeProvider.register")(function* (ctx: Conte
 export const apiKey = Effect.fn("VibeProvider.apiKey")(function* (ctx: Context) {
   const { credential } = yield* activeCredential(ctx, ID)
   if (credential?.type === "key") return credential.key
+  if (credential?.type === "oauth") return credential.access
   const provider = yield* ctx.provider.get({ providerID: ID }).pipe(Effect.option)
   if (Option.isNone(provider)) return undefined
   const key = provider.value.data.settings?.apiKey

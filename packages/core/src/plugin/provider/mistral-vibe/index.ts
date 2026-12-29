@@ -12,6 +12,7 @@ import { VibeProvider } from "./provider.js"
 import { VibeSessionHooks } from "./session-hooks.js"
 import { VibeEnv } from "./vibe/env.js"
 import { VibeHome } from "./vibe/home.js"
+import { VibeLogin } from "./vibe/login.js"
 import { VibeProbe } from "./vibe/probe.js"
 import { VibeSessions } from "./vibe/session.js"
 import { VibeStatus } from "./vibe/status.js"
@@ -62,9 +63,12 @@ export const make = (
         readonly timeouts?: VibeSessions.Timeouts
       }) => {
         const catalog = await run(VibeProvider.catalog(ctx))
+        const home = await VibeHome.ensure(global.data)
+        const apiKey = input.apiKey ?? (await run(VibeProvider.apiKey(ctx))) ?? process.env.MISTRAL_API_KEY
+        await VibeHome.pin(home, apiKey === VibeEnv.ACCOUNT)
         return VibeEnv.make({
-          home: await VibeHome.ensure(global.data),
-          apiKey: input.apiKey ?? (await run(VibeProvider.apiKey(ctx))) ?? process.env.MISTRAL_API_KEY,
+          home,
+          apiKey,
           maxOutputTokens: input.maxOutputTokens,
           headerTimeoutSeconds: seconds(input.timeouts?.headerMs),
           chunkTimeoutSeconds: seconds(input.timeouts?.chunkMs),
@@ -146,7 +150,15 @@ export const make = (
         )
 
       yield* VibeProvider.register(ctx, status)
-      yield* VibeIntegration.register(ctx, status)
+      yield* VibeIntegration.register(ctx, status, async () =>
+        VibeLogin.start({
+          executable: executable(),
+          env: await env({ apiKey: VibeEnv.ACCOUNT }),
+          cwd: ctx.location.directory,
+          clientVersion: app.version,
+          spawn: options.spawn,
+        }),
+      )
       yield* VibeAISDK.register(ctx, sessions)
       yield* VibeSessionHooks.register(ctx)
     }),

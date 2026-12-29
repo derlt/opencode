@@ -36,7 +36,9 @@ export const MAX_RESULT_CHARS = 12_000
 const KEEP_HEAD = 8_000
 const KEEP_TAIL = 3_000
 const INTERRUPT_WAIT_MS = 10_000
-const CONTINUE: readonly Block[] = [{ type: "text", text: "Continue the task from where the conversation above left off." }]
+const CONTINUE: readonly Block[] = [
+  { type: "text", text: "Continue the task from where the conversation above left off." },
+]
 
 /** opencode's request timeouts in milliseconds, or `false` for none. Vibe has no way to switch a timeout off. */
 export interface Timeouts {
@@ -412,12 +414,8 @@ export function make(deps: Dependencies): Interface {
 
     const finished = await (async () => {
       if (continuing) {
-        const results = new Map(tail.results.map((result) => [result.toolCallId, result]))
-        state.held.forEach((call, id) => {
-          const result = results.get(id)
-          state.held.delete(id)
-          call.answer(result?.error ? { error: { message: fit(result.text) } } : { output: fit(result?.text ?? "") })
-        })
+        // The steer goes first: images a tool returned arrive here as a user message, and Vibe must hold it before the
+        // results let it call the model again
         if (tail.user !== undefined && state.vibeSessionId && state.turnId) {
           await process.rpc.request("turn/steer", {
             sessionId: state.vibeSessionId,
@@ -428,6 +426,12 @@ export function make(deps: Dependencies): Interface {
           state.userSeen = tail.userCount
           await save(request.sessionID, state)
         }
+        const results = new Map(tail.results.map((result) => [result.toolCallId, result]))
+        state.held.forEach((call, id) => {
+          const result = results.get(id)
+          state.held.delete(id)
+          call.answer(result?.error ? { error: { message: fit(result.text) } } : { output: fit(result?.text ?? "") })
+        })
       } else {
         const started = await process.rpc.request("turn/start", {
           sessionId: state.vibeSessionId,

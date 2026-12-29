@@ -17,10 +17,10 @@ const tools: VibeSocket.Tool[] = [
   },
 ]
 
-const start = (mode = "ok") =>
+const start = (mode = "ok", extra: Record<string, string> = {}) =>
   VibeProcess.start({
     executable: process.execPath,
-    env: { ...process.env, FAKE_VIBE_MODE: mode } as Record<string, string>,
+    env: { ...process.env, FAKE_VIBE_MODE: mode, ...extra } as Record<string, string>,
     cwd: process.cwd(),
     tools,
     clientVersion: "test",
@@ -31,6 +31,31 @@ const start = (mode = "ok") =>
   })
 
 describe("VibeProcess", () => {
+  const signedIn = VibeEnv.make({ home: "/tmp/home", apiKey: VibeEnv.ACCOUNT, inherited: {} })
+
+  test("account sign-in turns the sign-in flag on and never passes a key", () => {
+    expect(signedIn.VIBE_CLI_OIDC_ENABLED).toBe("1")
+    expect(signedIn.MISTRAL_API_KEY).toBeUndefined()
+    const keyed = VibeEnv.make({ home: "/tmp/home", apiKey: "secret", inherited: { VIBE_CLI_OIDC_ENABLED: "1" } })
+    expect(keyed.VIBE_CLI_OIDC_ENABLED).toBeUndefined()
+  })
+
+  test("account sign-in identifies as programmatic, and refuses to run on a key instead", async () => {
+    const vibe = await start("ok", signedIn)
+    expect(vibe.info.cliAuthMechanism).toBe("oidc")
+    await vibe.stop()
+    await expect(start("no-account", signedIn)).rejects.toThrow("did not use the Mistral account sign-in")
+  })
+
+  test("a missing sign-in is not reported as a missing API key", async () => {
+    const vibe = await start("signed-out", signedIn)
+    try {
+      await expect(vibe.rpc.request("session/start", {})).rejects.toThrow("Not signed in to your Mistral account")
+    } finally {
+      await vibe.stop()
+    }
+  })
+
   test("handshakes on the socket, initializes over stdio, and runs a held tool call to the end", async () => {
     const vibe = await start()
     try {
