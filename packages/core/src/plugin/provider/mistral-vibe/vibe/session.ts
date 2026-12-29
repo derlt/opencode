@@ -573,7 +573,7 @@ export function make(deps: Dependencies): Interface {
 
   // A title, summary or compaction. It must not share the chat's process: a second `session/start` on one connection
   // replaces the first session. It has no tools, so it never uses a chat's process, but it can use the warm one that an
-  // earlier title or summary left (spec S34: a new `session/start` after `session/delete` takes 0.2 s).
+  // earlier title or summary left (a new `session/start` after `session/delete` takes 0.2 s).
   const utility = async (request: UtilityRequest, signal: AbortSignal) => {
     const input: Launch = { tools: [], apiKey: request.apiKey, timeouts: request.timeouts }
     const key = processKey(input)
