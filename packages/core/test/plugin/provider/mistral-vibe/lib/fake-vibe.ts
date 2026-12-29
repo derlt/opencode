@@ -4,9 +4,12 @@
 import { appendFileSync } from "node:fs"
 import { createConnection } from "node:net"
 import { createInterface } from "node:readline"
+import { VibeProbe } from "@opencode/core/plugin/provider/mistral-vibe/vibe/probe"
 
 const socketPath = process.argv[process.argv.indexOf("--agent-socket") + 1]!
 const mode = process.env.FAKE_VIBE_MODE ?? "ok"
+// What the handshake and `initialize` report. Tests pick a release to stand in for.
+const version = process.env.FAKE_VIBE_VERSION ?? "3.2.0"
 
 type Reply = Record<string, unknown>
 
@@ -33,7 +36,7 @@ const handshake = await socketRequest({
   jsonrpc: "2.0",
   id: 1,
   method: "agent/initialize",
-  params: { protocolVersion: mode === "bad-handshake" ? 3 : 2, vibeVersion: "3.2.0" },
+  params: { protocolVersion: mode === "bad-handshake" ? 3 : 2, vibeVersion: version },
 })
 if (handshake.error) process.exit(3)
 // A process offered no tools (a title or summary) has nothing to call, as in the real Vibe
@@ -56,7 +59,7 @@ let polls = 0
 const account = process.env.VIBE_CLI_OIDC_ENABLED === "1"
 // Recorded for tests: the fake is a separate process, so a file is the only way out
 const log = (line: string) => {
-  if (process.env.FAKE_VIBE_LOG) appendFileSync(process.env.FAKE_VIBE_LOG, line + "\n")
+  if (process.env.FAKE_VIBE_ORDER_LOG) appendFileSync(process.env.FAKE_VIBE_ORDER_LOG, line + "\n")
 }
 let activeModel = "none"
 let lastBlocks = ""
@@ -69,10 +72,9 @@ lines.on("line", async (line) => {
   const reply = (result: Reply) => write({ jsonrpc: "2.0", id: message.id, result })
   if (message.method === "initialize") {
     const entrypoint = (message.params.clientInfo as Reply).entrypoint
-    log(`initialize ${String(entrypoint)}`)
     // The real server lends the account sign-in only to its own entrypoints
     const oidc = account && entrypoint === "programmatic" && mode !== "no-account"
-    return reply({ serverInfo: { version: "3.2.0" }, cliAuthMechanism: oidc ? "oidc" : "api_key" })
+    return reply({ serverInfo: { version }, cliAuthMechanism: oidc ? "oidc" : "api_key" })
   }
   if (message.method === "setup/oidc-start") return reply({ attemptId: "attempt-1", flow: message.params.flow })
   if (message.method === "setup/oidc-poll") {
@@ -112,6 +114,20 @@ lines.on("line", async (line) => {
     // Like the real Vibe, which lists only its built-in models until it has an account's API key (recorded: 2 models
     // without a key, 6 with one)
     return reply({ config: { models: process.env.MISTRAL_API_KEY || account ? models : models.slice(0, 1) } })
+  }
+  if (message.method === "session/start" || message.method === "session/resume") {
+    const agentConfig = (message.params.agentConfig ?? {}) as Reply
+    // The real server forbids an `agentConfig` field it does not know (`extra="forbid"` in protocol.py). `todoPlan`,
+    // off by default only from 3.2.2, is one a client must ask for on that release and omit before it.
+    if (!VibeProbe.supported(version, VibeProbe.TODO_PLAN_VERSION) && "todoPlan" in agentConfig)
+      return write({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code: "invalid_params", message: "agentConfig.todoPlan: Extra inputs are not permitted" },
+      })
+    // Recorded for tests: the fake is a separate process, so a file is the only way out
+    if (process.env.FAKE_VIBE_LOG)
+      appendFileSync(process.env.FAKE_VIBE_LOG, JSON.stringify({ method: message.method, agentConfig }) + "\n")
   }
   if (message.method === "session/start" && mode === "signed-out")
     return write({

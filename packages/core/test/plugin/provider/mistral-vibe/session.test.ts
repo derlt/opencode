@@ -32,10 +32,16 @@ function memoryStore() {
   }
 }
 
-const sessions = (store: VibeSessions.Store, idleMs?: number, mode = "ok") =>
+const sessions = (store: VibeSessions.Store, idleMs?: number, mode = "ok", version = "3.2.0", log?: string) =>
   VibeSessions.make({
     executable: () => process.execPath,
-    env: async () => ({ ...process.env, FAKE_VIBE_MODE: mode }) as Record<string, string>,
+    env: async () =>
+      ({
+        ...process.env,
+        FAKE_VIBE_MODE: mode,
+        FAKE_VIBE_VERSION: version,
+        ...(log ? { FAKE_VIBE_LOG: log } : {}),
+      }) as Record<string, string>,
     cwd: process.cwd(),
     store,
     clientVersion: "test",
@@ -344,6 +350,51 @@ describe("VibeSessions", () => {
     }
   })
 
+  test("a session on 3.2.2 turns Vibe's todo plan off, and older Vibe is never sent the field it refuses", async () => {
+    type Opening = { method: string; agentConfig: { todoPlan?: boolean } }
+    const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "sessions.log")
+
+    // 3.2.0 and 3.2.1 forbid an `agentConfig` field they do not know, so these steps only finish without it
+    for (const version of ["3.2.0", "3.2.1"]) {
+      const { store } = memoryStore()
+      const older = sessions(store, undefined, "ok", version, log)
+      try {
+        const first = request("ses_plan", asked)
+        await older.run(first.value, new AbortController().signal)
+        expect(first.parts.some((part) => part.type === "error")).toBe(false)
+      } finally {
+        await older.close()
+      }
+    }
+
+    // 3.2.2 starts the session with the plan off, and resumes it with the same setting after opencode restarts
+    const { store } = memoryStore()
+    const current = sessions(store, undefined, "ok", "3.2.2", log)
+    await current.run(request("ses_plan", asked).value, new AbortController().signal)
+    await current.close()
+    const restarted = sessions(store, undefined, "ok", "3.2.2", log)
+    try {
+      const resumed = request("ses_plan", [
+        ...answered,
+        { role: "assistant", content: [{ type: "text", text: "got value-42" }] },
+        user("again"),
+      ])
+      await restarted.run(resumed.value, new AbortController().signal)
+      expect(resumed.parts.some((part) => part.type === "error")).toBe(false)
+    } finally {
+      await restarted.close()
+    }
+
+    const openings = (await Bun.file(log).text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Opening)
+    const starts = openings.filter((entry) => entry.method === "session/start")
+    expect(starts.map((entry) => entry.agentConfig.todoPlan)).toEqual([undefined, undefined, false])
+    const resumes = openings.filter((entry) => entry.method === "session/resume")
+    expect(resumes.map((entry) => entry.agentConfig.todoPlan)).toEqual([false])
+  })
+
   test("deleting a session after an opencode restart still deletes its Vibe sessions, through a short-lived process", async () => {
     const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "deleted.log")
     process.env.FAKE_VIBE_DELETE_LOG = log
@@ -469,7 +520,7 @@ describe("VibeSessions", () => {
 
   test("an image a tool returned reaches Vibe before the tool result does", async () => {
     const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "order.log")
-    process.env.FAKE_VIBE_LOG = log
+    process.env.FAKE_VIBE_ORDER_LOG = log
     const manager = sessions(memoryStore().store)
     try {
       await manager.run(request("ses_image", asked).value, new AbortController().signal)
@@ -482,7 +533,7 @@ describe("VibeSessions", () => {
       const lines = (await Bun.file(log).text()).trim().split("\n")
       expect(lines.filter((line) => line === "steer" || line === "answered")).toEqual(["steer", "answered"])
     } finally {
-      delete process.env.FAKE_VIBE_LOG
+      delete process.env.FAKE_VIBE_ORDER_LOG
       await manager.close()
     }
   })

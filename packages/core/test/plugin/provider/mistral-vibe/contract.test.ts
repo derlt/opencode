@@ -25,7 +25,7 @@ describe("Vibe contract", () => {
   })
 
   test("the recorded fixtures are not newer than the tested version", () => {
-    // Recordings may stay at an older release: the wire did not change between 3.2.0 and 3.2.1.
+    // Recordings may stay at an older release: the wire changed only additively from 3.2.0 through 3.2.2.
     // What must never happen is fixtures from a release we have not tested being replayed as if tested.
     expect(VibeProbe.supported(contract.testedMax, contract.fixtureTag.replace(/^v/, ""))).toBe(true)
   })

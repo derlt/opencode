@@ -5,6 +5,12 @@ import { VibeProcess } from "./process.js"
 /** The first Vibe this provider was written and tested against. Older ones differ in callbacks, tool path and login. */
 export const MIN_VERSION = "3.2.0"
 
+/**
+ * The first Vibe whose `AgentConfig` takes `todoPlan`: off for a session whose turn nobody watches, which is every
+ * session opencode starts. Older Vibe forbids an `agentConfig` key it does not know, so the field is not sent to them.
+ */
+export const TODO_PLAN_VERSION = "3.2.2"
+
 export interface Model {
   readonly name: string
   readonly alias: string
@@ -31,18 +37,23 @@ export class UnsupportedVersion extends Error {
 export async function run(options: Omit<VibeProcess.Options, "tools">): Promise<Result> {
   const vibe = await VibeProcess.start({ ...options, tools: [] })
   try {
-    const server = vibe.info.serverInfo as { version?: unknown } | undefined
-    const version = typeof server?.version === "string" ? server.version : vibe.vibeVersion
-    if (!supported(version)) throw new UnsupportedVersion(version)
+    const reported = version(vibe)
+    if (!supported(reported)) throw new UnsupportedVersion(reported)
     const read = await vibe.rpc.request("config/read", {})
     const config = (read.config ?? {}) as { models?: unknown }
     return {
-      version,
+      version: reported,
       models: Array.isArray(config.models) ? config.models.flatMap(toModel) : [],
     }
   } finally {
     await vibe.stop()
   }
+}
+
+/** What a started process reports: `serverInfo.version`, or the agent-socket handshake when it carries none. */
+export function version(process: VibeProcess.Interface) {
+  const server = process.info.serverInfo as { version?: unknown } | undefined
+  return typeof server?.version === "string" ? server.version : process.vibeVersion
 }
 
 /** Compares dotted numeric versions; anything that is not numeric is unsupported. */

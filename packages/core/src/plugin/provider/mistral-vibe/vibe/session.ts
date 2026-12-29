@@ -11,6 +11,7 @@ import type {
 import { createHash } from "node:crypto"
 import { ConvertVibeStream } from "../language-model/convert-vibe-stream.js"
 import { VibeToolNames } from "../tools/names.js"
+import { VibeProbe } from "./probe.js"
 import { VibeProcess } from "./process.js"
 import type { VibeSocket } from "./socket.js"
 
@@ -496,13 +497,15 @@ export function make(deps: Dependencies): Interface {
     state.effort = request.effort
   }
 
-  const agentConfig = (system: string) => ({
+  const agentConfig = (system: string, process: VibeProcess.Interface) => ({
     cwd: deps.cwd,
     systemPrompt: system,
     approvalPolicy: "auto-approve",
     disabledTools: ["re:.*"],
     headless: true,
     trustWorkspace: false,
+    // opencode shows no Vibe turn, and the plan is written for one that is watched. Older Vibe refuses the key.
+    ...(VibeProbe.supported(VibeProbe.version(process), VibeProbe.TODO_PLAN_VERSION) ? { todoPlan: false } : {}),
   })
 
   // First message, a process restart, or a history Vibe has not seen: resume the saved Vibe session when it still
@@ -521,7 +524,7 @@ export function make(deps: Dependencies): Interface {
     if (matches && resumed) {
       await process.rpc.request("session/resume", {
         sessionId: state.vibeSessionId,
-        agentConfig: agentConfig(system),
+        agentConfig: agentConfig(system, process),
         interruptLeftTurn: true,
       })
       // The resumed session runs the model it was last given, which this process does not know
@@ -530,7 +533,7 @@ export function make(deps: Dependencies): Interface {
     }
     if (state.vibeSessionId) state.replaced.push(state.vibeSessionId)
     const started = await process.rpc.request("session/start", {
-      agentConfig: agentConfig(system),
+      agentConfig: agentConfig(system, process),
       model: request.model,
       ...(request.effort ? { reasoningEffort: request.effort } : {}),
       sessionOnly: true,
@@ -588,7 +591,7 @@ export function make(deps: Dependencies): Interface {
       const blocks = endsWithUser ? last.content.flatMap((part, index) => toBlock(part, index)) : CONTINUE
       const tail: Tail = { results: [], user: undefined, blocks, userCount: 1, start: lastIndex }
       const started = await process.rpc.request("session/start", {
-        agentConfig: agentConfig(systemPrompt(request.prompt, [])),
+        agentConfig: agentConfig(systemPrompt(request.prompt, []), process),
         model: request.model,
         sessionOnly: true,
       })

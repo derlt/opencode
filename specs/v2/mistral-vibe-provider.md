@@ -325,7 +325,7 @@ All field names are **[verified: `vibe_schema.py`]**. **[tested, S8]** With `VIB
 
 `session/start` carries **[verified: `protocol.py:441-570`]**:
 
-- `agentConfig`: `cwd`, `systemPrompt`, `approvalPolicy: "auto-approve"`, `disabledTools: ["re:.*"]`, `headless: true` (no scheduled loops or goals **[verified: `_unified_harness_backend_adapter.py:3269`, `_runtime.py:2432`]**), `trustWorkspace: false`.
+- `agentConfig`: `cwd`, `systemPrompt`, `approvalPolicy: "auto-approve"`, `disabledTools: ["re:.*"]`, `headless: true` (no scheduled loops or goals **[verified: `_unified_harness_backend_adapter.py:3269`, `_runtime.py:2432`]**), `trustWorkspace: false`. From 3.2.2 also `todoPlan: false`, the plan being written for a turn a client shows **[verified: `protocol.py:501`, `_runtime.py:571`]**. `AgentConfig` forbids a field it does not know **[verified: `_model.py`]**, so 3.2.0 and 3.2.1, which have no `todoPlan`, are sent none.
 - `model`, `reasoningEffort`, `sessionOnly: true`.
 - `title`: opencode's title, so Vibe never names it.
 
