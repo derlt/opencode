@@ -13,6 +13,11 @@ on:
         description: "Release tag to create or update (leave empty for vibe-build-<short sha>)"
         required: false
         type: string
+  # `workflow_dispatch` only reaches a workflow that is also on the default branch, and this fork's dev mirrors
+  # upstream. A `vibe-build-*` tag runs the workflow of the tagged commit instead, so push one to release.
+  push:
+    tags:
+      - "vibe-build-*"
 
 permissions:
   contents: write
@@ -49,6 +54,9 @@ jobs:
         working-directory: packages/cli
         env:
           BUN_COMPILE_RELEASE: bun-v1.4.4
+          # Without it a tag checkout builds as `detached`. This channel keeps its own database, apart from an installed
+          # opencode's, and leaves feature flags off unless asked for.
+          OPENCODE_CHANNEL: mistral-vibe
           GH_TOKEN: ${{ github.token }}
         run: bun run build -- --skip-web-ui --skip-install --single
 
@@ -58,12 +66,13 @@ jobs:
           test -x "$BIN"
           "$BIN" --version
           "$BIN" --help > /dev/null
+          grep -aq "vibe-app-server" "$BIN"
           du -h "$BIN"
 
       - name: Package
         id: package
         run: |
-          TAG="${{ inputs.tag }}"
+          TAG="${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}"
           [ -n "$TAG" ] || TAG="vibe-build-$(git rev-parse --short=8 HEAD)"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           NAME="opencode-linux-x64-$TAG"
@@ -91,7 +100,7 @@ jobs:
           FILE: ${{ steps.package.outputs.file }}
           SUM: ${{ steps.package.outputs.sum }}
         run: |
-          NOTES="Headless opencode built from \`${{ github.sha }}\` on a GitHub-hosted runner, from the workflow in this fork. No Rune web bundle (\`--skip-web-ui\`), so \`opencode serve\` has no embedded web UI."
+          NOTES="Headless opencode built from \`${{ github.sha }}\` on a GitHub-hosted runner, from the workflow in this fork. No Rune web bundle (\`--skip-web-ui\`), so \`opencode serve\` has no embedded web UI. Turn the provider on with \`OPENCODE_FLAGS=mistral_vibe\`; sessions are kept in \`opencode-mistral-vibe.db\`."
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" "$FILE" "$SUM" --clobber
           else
