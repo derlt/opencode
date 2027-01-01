@@ -4,16 +4,15 @@ import {
   ai,
   type AssistantMessage,
   type FinishReason,
-  type LanguageModel,
-  type LLM,
+  type Model,
+  type TextRequestInput,
   StreamEvent,
-  type LLMRequest,
+  type TextRequest,
   Media,
   Message,
   ToolDefinition,
 } from "../src/effect.js"
-import { LLMResponse } from "../src/schema/index.js"
-import { generateResponse } from "./lib/response.js"
+import { generateResponse, responseOf, type TestResponse } from "./lib/response.js"
 import { tool } from "../src/tool.js"
 
 export const weatherToolName = "get_weather"
@@ -41,6 +40,17 @@ export const weatherTool = ToolDefinition.make({
   },
 })
 
+export const parisWeatherTool = ToolDefinition.make({
+  name: weatherToolName,
+  description: "Get the current weather in a city",
+  inputSchema: {
+    type: "object",
+    properties: { city: { type: "string", enum: ["Paris"] } },
+    required: ["city"],
+    additionalProperties: false,
+  },
+})
+
 export const weatherRuntimeTool = tool({
   name: weatherToolName,
   description: weatherTool.description,
@@ -53,7 +63,7 @@ export const weatherRuntimeTool = tool({
 })
 
 export const weatherToolLoopRequest = (input: {
-  readonly model: LanguageModel
+  readonly model: Model
   readonly system?: string
   readonly maxTokens?: number
   readonly temperature?: number | false
@@ -68,7 +78,7 @@ export const weatherToolLoopRequest = (input: {
   })
 
 export const goldenWeatherToolLoopRequest = (input: {
-  readonly model: LanguageModel
+  readonly model: Model
   readonly maxTokens?: number
   readonly temperature?: number | false
 }) =>
@@ -83,7 +93,7 @@ const restroomImage = () =>
     Effect.map((bytes) => Buffer.from(bytes).toString("base64")),
   )
 
-export const runWeatherToolLoop = (request: LLMRequest) =>
+export const runWeatherToolLoop = (request: TextRequest) =>
   ai.loop({ ...request, tools: [weatherRuntimeTool] }).pipe(Stream.runCollect)
 
 export const expectFinish = (events: ReadonlyArray<StreamEvent>, reason: FinishReason) =>
@@ -109,24 +119,24 @@ export const expectWeatherToolLoop = (events: ReadonlyArray<StreamEvent>) => {
     result: { type: "json", value: { temperature: 22, condition: "sunny" } },
   })
 
-  const output = LLMResponse.text({ events })
+  const output = responseOf(events)?.text
   expect(output).toContain("Paris")
   expect(output.trim().length).toBeGreaterThan(0)
 }
 
 export const expectGoldenWeatherToolLoop = (events: ReadonlyArray<StreamEvent>) => {
   expectWeatherToolLoop(events)
-  expect(LLMResponse.text({ events }).trim()).toMatch(/^Paris is sunny\.?$/)
+  expect(responseOf(events)?.text.trim()).toMatch(/^Paris is sunny\.?$/)
 }
 
 export interface GoldenScenarioContext {
-  readonly model: LanguageModel
+  readonly model: Model
   readonly prompt?: string
   readonly maxTokens?: number
   readonly temperature?: number | false
 }
 
-const generate = (request: LLMRequest) => generateResponse(request)
+const generate = (request: TextRequest) => generateResponse(request)
 
 const generation = (context: GoldenScenarioContext, maxTokens: number) =>
   context.temperature === false ? { maxTokens } : { maxTokens, temperature: context.temperature ?? 0 }
@@ -156,10 +166,10 @@ type AssistantStep = {
   readonly system?: string
   readonly maxTokens?: number
   readonly finish?: FinishReason
-  readonly tools?: LLM.LLMRequestInput["tools"]
-  readonly toolChoice?: LLM.LLMRequestInput["toolChoice"]
-  readonly providerOptions?: LLMRequest["providerOptions"]
-  readonly assert?: (response: LLMResponse) => void
+  readonly tools?: TextRequestInput["tools"]
+  readonly toolChoice?: TextRequestInput["toolChoice"]
+  readonly native?: TextRequest["native"]
+  readonly assert?: (response: TestResponse) => void
 }
 type ConversationStep = UserStep | AssistantStep
 
@@ -177,12 +187,12 @@ const assistant = {
   ): ConversationStep => ({ type: "assistant", toolCall: { name, input }, finish: "tool-calls", ...options }),
   expectEncryptedReasoningText: (
     text: AssistantTextExpectation,
-    options?: Omit<AssistantStep, "type" | "text" | "reasoning" | "toolCall" | "providerOptions">,
+    options?: Omit<AssistantStep, "type" | "text" | "reasoning" | "toolCall" | "native">,
   ): ConversationStep => ({
     type: "assistant",
     text,
     reasoning: "openai-encrypted",
-    providerOptions: encryptedReasoningOptions,
+    native: encryptedReasoningOptions,
     ...options,
   }),
 }
@@ -195,7 +205,7 @@ const assertAssistantText = (actual: string, expected: AssistantTextExpectation)
   expect(actual.trim()).toMatch(expected)
 }
 
-const assertAssistantToolCall = (response: LLMResponse, expected: NonNullable<AssistantStep["toolCall"]>) => {
+const assertAssistantToolCall = (response: TestResponse, expected: NonNullable<AssistantStep["toolCall"]>) => {
   // Bun's toMatchObject writes asymmetric matchers such as expect.any(String) into the received object,
   // which would corrupt the tool call before it is replayed, so check the id separately.
   expect(response.toolCalls).toHaveLength(1)
@@ -206,16 +216,16 @@ const assertAssistantToolCall = (response: LLMResponse, expected: NonNullable<As
 // The generated golden scenarios only model one assistant shape at a time:
 // encrypted reasoning + text, text, or tool call. Keep mixed interleavings in
 // focused protocol tests where event order can be asserted directly.
-const assistantMessageFromResponse = (response: LLMResponse, step: AssistantStep) => {
+const assistantMessageFromResponse = (response: TestResponse, step: AssistantStep) => {
   const content: Array<AssistantMessage["content"][number]> = []
   if (step.reasoning === "openai-encrypted") {
     const reasoning = response.events.find(
       (event): event is Extract<StreamEvent, { readonly type: "reasoning-end" }> =>
-        event.type === "reasoning-end" && typeof event.providerMetadata?.openai?.itemId === "string",
+        event.type === "reasoning-end" && typeof event.native?.openai?.itemId === "string",
     )
     if (!reasoning) throw new Error("OpenAI Responses did not return reasoning metadata")
-    expect(reasoning.providerMetadata?.openai?.reasoningEncryptedContent).toEqual(expect.any(String))
-    content.push({ type: "reasoning", text: response.reasoning, providerMetadata: reasoning.providerMetadata })
+    expect(reasoning.native?.openai?.reasoningEncryptedContent).toEqual(expect.any(String))
+    content.push({ type: "reasoning", text: response.reasoning, native: reasoning.native })
   }
 
   if (response.text.length > 0) content.push({ type: "text", text: response.text })
@@ -240,7 +250,7 @@ const runGeneratedConversation = (context: GoldenScenarioContext, steps: Readonl
           messages,
           tools: step.tools,
           toolChoice: step.toolChoice,
-          providerOptions: step.providerOptions,
+          native: step.native,
           ...generation(context, step.maxTokens ?? context.maxTokens ?? 80),
         }),
       )
@@ -258,7 +268,7 @@ const runTextScenario = (context: GoldenScenarioContext) =>
     assistant.expectText(/^Hello!?$/, {
       system: "You are concise.",
       maxTokens: context.maxTokens ?? 40,
-      providerOptions: context.model.route.id === "gemini" ? { thinkingConfig: { thinkingBudget: 0 } } : undefined,
+      native: context.model.api.name === "generate-content" ? { thinkingConfig: { thinkingBudget: 0 } } : undefined,
     }),
   ])
 
@@ -340,7 +350,7 @@ const runReasoningScenario = (context: GoldenScenarioContext) =>
     user("Think briefly, then reply exactly with: Hello!"),
     assistant.expectText(/^Hello!?$/, {
       system: "Show concise reasoning when the provider supports visible reasoning summaries.",
-      providerOptions: { reasoningEffort: "low", reasoningSummary: "auto" },
+      native: { reasoningEffort: "low", reasoningSummary: "auto" },
       maxTokens: context.maxTokens ?? 120,
       assert: (response) => expect(response.usage?.reasoningTokens ?? 0).toBeGreaterThan(0),
     }),
@@ -354,7 +364,7 @@ const runReasoningContinuationScenario = (context: GoldenScenarioContext) =>
       maxTokens: context.maxTokens ?? 120,
     }),
     user("Now reply exactly with: Done."),
-    assistant.expectText(/^Done\.?$/, { maxTokens: 40, providerOptions: encryptedReasoningOptions }),
+    assistant.expectText(/^Done\.?$/, { maxTokens: 40, native: encryptedReasoningOptions }),
   ])
 
 const runToolLoopScenario = (context: GoldenScenarioContext) =>
@@ -394,7 +404,7 @@ export const goldenScenarioTags = (id: GoldenScenarioID) => [...goldenScenarios[
 export const runGoldenScenario = (id: GoldenScenarioID, context: GoldenScenarioContext) =>
   goldenScenarios[id].run(context)
 
-const usageSummary = (usage: LLMResponse["usage"] | undefined) => {
+const usageSummary = (usage: TestResponse["usage"] | undefined) => {
   if (!usage) return undefined
   return Object.fromEntries(
     [

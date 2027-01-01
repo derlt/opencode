@@ -1,7 +1,8 @@
 import { expect } from "bun:test"
 import { Effect, Schema } from "effect"
-import { AI, ai, Message } from "../../src/effect.js"
-import { Anthropic, GoogleVertexMessages } from "../../src/providers/index.js"
+import { ai, Message } from "../../src/effect.js"
+import { Anthropic } from "../../src/providers/anthropic.js"
+import { GoogleVertex } from "../../src/providers/google-vertex.js"
 import { testEffect } from "../lib/effect.js"
 import { dynamicResponse, fixedResponse } from "../lib/http.js"
 import { sseEvents } from "../lib/sse.js"
@@ -12,6 +13,32 @@ for (const fixture of [
     name: "empty iterations fall back to top-level usage",
     usage: { input_tokens: 2, output_tokens: 3, cache_read_input_tokens: null, iterations: [] },
     expected: { inputTokens: 2, outputTokens: 3, totalTokens: 5, contextTokens: undefined },
+  },
+  {
+    name: "null iterations fall back to top-level usage",
+    usage: { input_tokens: 2, output_tokens: 3, iterations: null },
+    expected: { inputTokens: 2, outputTokens: 3, totalTokens: 5, contextTokens: undefined },
+  },
+  {
+    name: "non-empty iterations fall back to top-level thinking_tokens and web_search_requests",
+    usage: {
+      input_tokens: 10,
+      output_tokens: 20,
+      output_tokens_details: { thinking_tokens: 12 },
+      server_tool_use: { web_search_requests: 2 },
+      iterations: [
+        { type: "compaction", input_tokens: 4, output_tokens: 5 },
+        { type: "message", input_tokens: 6, output_tokens: 15 },
+      ],
+    },
+    expected: {
+      inputTokens: 10,
+      outputTokens: 20,
+      reasoningTokens: 12,
+      webSearches: 2,
+      totalTokens: 30,
+      contextTokens: 6,
+    },
   },
   {
     name: "compaction-only usage has no post-compaction context size",
@@ -82,9 +109,9 @@ for (const fixture of [
     ),
   ).effect(fixture.name, () =>
     Effect.gen(function* () {
-      const result = yield* AI.generate(
+      const result = yield* ai.generate(
         ai.request({
-          model: Anthropic.configure({ apiKey: "test" }).model("claude-opus-4-6"),
+          model: Anthropic.anthropic({ apiKey: "test" }).model("claude-opus-4-6"),
           prompt: "hello",
         }),
       )
@@ -138,9 +165,9 @@ testEffect(
   ),
 ).effect("streaming server-side fallback merges message_start usage with message_delta iterations", () =>
   Effect.gen(function* () {
-    const result = yield* AI.generate(
+    const result = yield* ai.generate(
       ai.request({
-        model: Anthropic.configure({ apiKey: "test" }).model("claude-opus-4-6"),
+        model: Anthropic.anthropic({ apiKey: "test" }).model("claude-opus-4-6"),
         prompt: "hello",
       }),
     )
@@ -157,8 +184,8 @@ testEffect(
 )
 
 for (const model of [
-  Anthropic.configure({ apiKey: "test" }).model("claude-opus-4-6"),
-  GoogleVertexMessages.configure({ accessToken: "test", project: "test" }).model("claude-opus-4-6"),
+  Anthropic.anthropic({ apiKey: "test" }).model("claude-opus-4-6"),
+  GoogleVertex.googleVertex({ accessToken: "test", project: "test" }).model("claude-opus-4-6", { api: "messages" }),
 ]) {
   for (const summary of ["Summary of the conversation", null]) {
     const block = { type: "compaction", content: summary }
@@ -214,7 +241,7 @@ for (const model of [
             model,
             prompt: "hello",
             http: { headers: { "anthropic-beta": "existing-beta" } },
-            providerOptions: {
+            native: {
               contextManagement: {
                 edits: [
                   {
@@ -236,9 +263,9 @@ for (const model of [
           expect(first.usage?.contextTokens).toBe(1000)
           const codec = Schema.fromJsonString(Message)
           const message = Schema.decodeSync(codec)(Schema.encodeSync(codec)(first.message))
-          yield* AI.generate({
+          yield* ai.generate({
             ...request,
-            providerOptions: {},
+            native: {},
             messages: [...request.messages, message, Message.user("continue")],
           })
         }),
@@ -258,10 +285,12 @@ for (const events of [
     `rejects malformed compaction lifecycle: ${JSON.stringify(events)}`,
     () =>
       Effect.gen(function* () {
-        const error = yield* AI.generate(
-          ai.request({ model: Anthropic.configure({ apiKey: "test" }).model("claude-opus-4-6"), prompt: "hello" }),
-        ).pipe(Effect.flip)
-        expect(error.reason._tag).toBe("InvalidProviderOutput")
+        const error = yield* ai
+          .generate(
+            ai.request({ model: Anthropic.anthropic({ apiKey: "test" }).model("claude-opus-4-6"), prompt: "hello" }),
+          )
+          .pipe(Effect.flip)
+        expect(error.reason._tag).toBe("InvalidOutput")
         expect(error.reason.http?.status).toBe(200)
       }),
   )

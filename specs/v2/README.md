@@ -27,11 +27,12 @@ Generated clients follow the assembled public `HttpApi`. GitHub issues own activ
 
 ## Decision Records
 
-| Document                                            | Status                   | Job                                                                                                       |
-| --------------------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------- |
-| [Event stream](./event-stream-architecture.md)      | Accepted and implemented | Record why public events use one encoded feed with independent queues.                                    |
-| [Provider policy](./provider-policy.md)             | Accepted and implemented | Allow or deny provider use and permission checks, with Console-managed statements having final authority. |
-| [Claude Agent provider](./claude-agent-provider.md) | Draft                    | Record the design decisions behind the Claude Agent provider.                                             |
+| Document                                                | Status                   | Job                                                                                                       |
+| ------------------------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| [Event stream](./event-stream-architecture.md)          | Accepted and implemented | Record why public events use one encoded feed with independent queues.                                    |
+| [Provider policy](./provider-policy.md)                 | Accepted and implemented | Allow or deny provider use and permission checks, with Console-managed statements having final authority. |
+| [Identities](./identities.md)                           | Draft                    | Sign in once with a company identity provider and use the token for providers and MCP servers.            |
+| [Gateway model discovery](./gateway-model-discovery.md) | Shipped                  | Discover a custom provider's models from its gateway's model list, authenticated like chat.               |
 
 ## Historical Context
 
@@ -40,3 +41,11 @@ Generated clients follow the assembled public `HttpApi`. GitHub issues own activ
 | [Catalog/config/plugin lifecycle](./catalog-config-plugin-lifecycle.md) | Preserve the option comparison that led to replayable Location-scoped catalog transforms. |
 
 Do not add implementation checklists here. Put actionable work in GitHub issues and package-specific contributor guidance next to the code it governs.
+
+## Fork Additions
+
+| Document                                            | Status | Job                                                                                              |
+| --------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------ |
+| [Mistral Vibe provider](./mistral-vibe-provider.md) | Draft  | Record the design decisions behind the Mistral Vibe provider and the Vibe surface it depends on. |
+
+This fork keeps its own row here rather than in the tables above: upstream rewrites those tables, so a fork-only row inside them collides on every `fork-sync` replay.

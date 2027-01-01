@@ -17,6 +17,7 @@ export const ID = Schema.String.pipe(
     googleVertex: schema.make("google-vertex"),
     githubCopilot: schema.make("github-copilot"),
     claudeAgent: schema.make("claude-agent"),
+    mistralVibe: schema.make("mistral-vibe"),
     amazonBedrock: schema.make("amazon-bedrock"),
     azure: schema.make("azure"),
     openrouter: schema.make("openrouter"),
@@ -127,6 +128,12 @@ export const Info = Schema.Struct({
   /** Inherited by every model of this provider; model compatibility overrides individual fields. */
   compatibility: ProviderCompatibility.pipe(optional),
   ...Overlays,
+  experimental: Schema.Struct({
+    identity: Schema.String.pipe(optional).annotate({
+      description:
+        "Experimental: may change without compatibility guarantees. The configured identity whose token this provider sends, independent of integrationID.",
+    }),
+  }).pipe(optional),
 })
   .annotate({ identifier: "Provider.Info" })
   .pipe(

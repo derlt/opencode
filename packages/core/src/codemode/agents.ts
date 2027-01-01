@@ -17,9 +17,9 @@ import {
   Scope,
 } from "effect"
 import { Instructions } from "../instructions/index.js"
-import { CodeModeExecution } from "./execution.js"
+import { CodeModeExecution, later } from "./execution.js"
 
-/** Key stored in a child session's metadata when started by Code Mode's `agent()` or `agents.start()`. */
+/** Key stored in a child session's metadata when started by Code Mode's `agent()` or `agent.start()`. */
 export const METADATA_KEY = "codemodeAgent"
 
 /** The tool an `agent()` child with a schema returns its result through. Only those children see it. */
@@ -27,13 +27,21 @@ export const OUTPUT_TOOL = "structured_output"
 
 export interface SessionMarker {
   readonly childID: string
+  /**
+   * `"agent"` for a child of a durable `agent()` call, which a restart keeps when the script waiting on it resumes;
+   * `"worker"` for an `agent.start()` handle. Absent on markers written before durable `agent()`, which behave as
+   * workers.
+   */
+  readonly kind?: "agent" | "worker"
+  /** The Code Mode run that started this `agent()` child, so only that wait keeps it after a restart. */
+  readonly runID?: string
   readonly structured: boolean
   readonly schema?: JsonSchema.JsonSchema
   readonly wrapped?: boolean
   readonly closed?: boolean
 }
 
-/** Reads the marker written on a child session created by `agent()` or `agents.start()`, ignoring inherited parent markers. */
+/** Reads the marker written on a child session created by `agent()` or `agent.start()`, ignoring inherited parent markers. */
 export function sessionMarker(
   sessionID: string,
   metadata: Readonly<Record<string, unknown>> | undefined,
@@ -43,6 +51,8 @@ export function sessionMarker(
   return {
     childID: entry.childID,
     structured: entry.structured,
+    ...(entry.kind === "agent" || entry.kind === "worker" ? { kind: entry.kind } : {}),
+    ...(typeof entry.runID === "string" ? { runID: entry.runID } : {}),
     ...(isRecord(entry.schema) ? { schema: entry.schema as JsonSchema.JsonSchema } : {}),
     ...(typeof entry.wrapped === "boolean" ? { wrapped: entry.wrapped } : {}),
     ...(typeof entry.closed === "boolean" ? { closed: entry.closed } : {}),
@@ -67,9 +77,33 @@ export function isOpenWorker(sessionID: string) {
   return openWorkers.has(sessionID)
 }
 
+/** Snapshots the worker sessions this process holds open handles for. */
+export function openWorkerIDs(): ReadonlySet<string> {
+  return new Set(openWorkers)
+}
+
 /** True when this worker session has been durably marked closed. */
 export function isClosedWorker(sessionID: string, metadata: Readonly<Record<string, unknown>> | undefined): boolean {
   return sessionMarker(sessionID, metadata)?.closed === true
+}
+
+/** A session's metadata with its Code Mode marker closed, keeping whatever else the metadata carries. */
+export function closedMetadata(sessionID: string, metadata: Readonly<Record<string, unknown>> | undefined) {
+  return { ...(metadata ?? {}), [METADATA_KEY]: { childID: sessionID, structured: false, closed: true } }
+}
+
+/**
+ * Whether a session is an `agent.start()` worker (or a legacy child marker), from the marker a restart persisted. At
+ * boot no worker is open yet, so a notice for one must not be sent with `resume: true` on the strength of the
+ * in-process handles. A durable `agent()` child is an ordinary session whose own scripts deliver their notices.
+ */
+export function isWorkerSession(session: {
+  readonly id: string
+  readonly parentID?: string
+  readonly metadata?: Readonly<Record<string, unknown>>
+}): boolean {
+  const marker = sessionMarker(session.id, session.metadata)
+  return session.parentID !== undefined && marker !== undefined && marker.kind !== "agent"
 }
 
 export function markStopping(sessionID: string) {
@@ -98,21 +132,20 @@ export interface Output {
   readonly codec: Schema.Codec<unknown>
 }
 
-export const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const
-export type Effort = (typeof EFFORTS)[number]
-
 export interface AgentInput {
   readonly prompt: string
   readonly agent?: string
   readonly model?: string
-  readonly effort?: Effort
   readonly label?: string
   readonly output?: Output
   /** Extra attempts after a failure that is not a usage or rate limit. */
   readonly retries?: number
 }
 
-/** What a durable agent() call keeps across a suspend: the child session its wait reconnects to. */
+/**
+ * What a durable agent() call keeps across a suspend: the child session its wait reconnects to.
+ * Saved in Code Mode snapshots: any change must bump `RUN_STATE_FORMAT` (codemode/tool.ts).
+ */
 export type AgentData = {
   readonly childSessionID: string
 }
@@ -123,9 +156,8 @@ export type TurnGate = <A>(effect: Effect.Effect<A, CallError>, retries?: number
 export interface StartInput {
   readonly agent?: string
   readonly model?: string
-  readonly effort?: Effort
   readonly label?: string
-  readonly gate?: TurnGate
+  readonly gate: TurnGate
   readonly onStart?: (worker: Worker) => Effect.Effect<void>
 }
 
@@ -155,7 +187,6 @@ export interface Worker {
 export interface LlmInput {
   readonly prompt: string
   readonly model?: string
-  readonly effort?: Effort
   readonly system?: string
   readonly output?: Output
 }
@@ -164,11 +195,12 @@ export interface LlmInput {
 export class CallError extends Schema.TaggedError<CallError>()("CodeModeAgents.CallError", {
   message: Schema.String,
   limit: Schema.Boolean,
+  retryable: Schema.optional(Schema.Boolean),
 }) {}
 
 type Execution = CodeModeExecution.Service["Service"]
 
-/** What runs agent(), agents.start() and llm() for a session; the codemode-agents plugin provides it. */
+/** What runs agent(), agent.start() and llm() for a session; the codemode-agents plugin provides it. */
 export interface Implementation {
   /**
    * A durable call: `start` creates the child session, `wait` reconnects to it for the result (again after a
@@ -191,7 +223,7 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/CodeModeAgents") {}
 
-export const layer = Layer.effect(
+const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const current = yield* Ref.make<Implementation | undefined>(undefined)
@@ -211,27 +243,48 @@ export const node = makeLocationNode({ service: Service, layer, deps: [] })
 export const unavailable = Service.of({ register: () => Effect.void, current: Effect.succeed(undefined) })
 
 // prettier-ignore
-const guide = `## agent(), agents.start() and llm() in Code Mode
+const guide = `## agent(), agent.start() and llm() in Code Mode
 
-Scripts you run with \`execute\` also have these globals:
-- \`await agent(prompt, { schema?, agent?, model?, effort?, label?, retries? })\` starts a subagent (default \`"general"\`, use \`"explore"\` for read-only work) in its own child session, waits for it, returns its final text or a value checked against \`schema\` (a JSON Schema object), and stops anything it left running.
-- \`await agents.start({ agent?, model?, effort?, label? })\` starts a reusable worker handle (\`id\`, \`await ask(message, { schema?, retries? })\`, \`await jobs()\`, \`await stop()\`, \`await close()\`). Handles close automatically when \`execute\` returns — put multi-turn \`w.ask()\` calls in the same \`execute\` script; closed workers stay readable in history, not promptable.
-- \`await llm(prompt, { schema?, system?, model?, effort?, label?, retries? })\` makes one fast model call with no tools and no history (defaults to low reasoning effort). Use it whenever the script already has the text to classify, extract, summarize or verify.
+Inside \`execute\`, these globals accept an optional options object. Unknown keys are errors.
+- \`await agent(prompt, { schema?, agent?, model?, label?, retries? })\` runs one child with tools and no parent history, waits for it, and returns its final text or a value checked against \`schema\` (a JSON Schema object). The child is a full subagent run; \`agent()\` stops anything it left running when the call ends.
+- \`const w = await agent.start({ agent?, model?, label? })\` starts a reusable worker that keeps its history for this script. \`await w.ask(message, { schema?, retries? })\` runs one turn and returns its reply, or a value checked against \`schema\`. \`w.id\` is its transcript ID. \`await w.jobs()\` lists its running background jobs as \`{ id, kind: "shell" | "codemode", title, command?, status: "running", startedAt }\`. \`await w.stop()\` interrupts active and queued work but leaves the handle open; \`await w.close()\` disposes of it.
+- \`await llm(prompt, { schema?, system?, model?, label?, retries? })\` makes one stateless model call with no tools or history. Without \`schema\` it returns text; with \`schema\` it returns the checked value, so do not parse it. Use it to classify, extract, summarize or judge text the script already has.
 
-For speed, put scouting, per-item pipelining (\`Promise.all(items.map(async (item) => { const a = await ...; const b = a.flagged ? await ... : null; return ... }))\`), and writing final files in ONE \`execute\` call instead of bouncing intermediate results back to the main session between turns. Read small shared files once in the script and include them in prompts instead of having every worker re-read them. Pass \`effort: "low"\` to \`agent()\` for mechanical stages; omit or pass \`"high"\` for harder reasoning. After any usage/rate limit, no more calls start.
+\`agent\` is the subagent role (\`"general"\` by default, \`"explore"\` for read-only work). \`model\` is \`"providerID/modelID"\` or \`"providerID/modelID#variant"\`; omit it to inherit, and find ids and variants with \`tools.opencode.models\`. \`label\` titles the call's progress row and any child session, not the prompt. \`system\` is an instruction separate from \`prompt\`. \`retries\` allows 0–3 extra attempts on failure. Use it instead of a manual retry loop. After any usage or rate limit, no more calls start. Read a small shared file once and include it in worker prompts instead of having each worker read it.
 
-Each \`agent()\` or \`agents.start()\` worker is a full subagent run. Start agents only when the user asks for parallel agents, multi-agent work or a workflow; otherwise describe what a script would do and ask. Load the \`codemode-agents\` skill only if you need advanced multi-stage patterns.`
+Reuse one worker when later turns need earlier context:
+\`\`\`js
+const w = await agent.start({ agent: "explore", label: "docs" })
+try {
+  const names = await w.ask("Find documented features", {
+    schema: { type: "array", items: { type: "string" } },
+  })
+  if (!names.length) return []
+  return await w.ask(\`Explain \${names[0]}\`, { retries: 2 })
+} finally {
+  await w.close()
+}
+\`\`\`
+
+A worker belongs to the script that started it. It closes when that script ends, including failure or interruption; a script that moves to the background keeps its workers until it finishes. Closed workers stay readable in history but cannot be prompted, so do not keep a handle for a later script.
+
+Independent calls run together when started before awaiting. When some may fail, keep each item's identity and skip its dependent work on rejection:
+\`\`\`js
+const settled = await Promise.allSettled(items.map((item) => agent(\`Review \${item.id}\`, { label: item.id })))
+return settled.map((r, i) => r.status === "fulfilled" ? { item: items[i], reply: r.value } : { failed: items[i].id })
+\`\`\`
+If a later required step fails, return the requested failure value or propagate it rather than an earlier answer. Await every call whose result or cleanup matters. The \`codemode-agents\` skill has advanced fan-out, verification and reuse patterns.`
 
 // prettier-ignore
 const llmOnlyGuide = `## llm() in Code Mode
 
 Scripts you run with \`execute\` also have this global:
-- \`await llm(prompt, { schema?, system?, model?, effort?, label?, retries? })\` makes one fast model call with no tools and no history (defaults to low reasoning effort). Use it whenever the script already has the text to classify, extract, summarize or verify. After any usage/rate limit, no more calls start.`
+- \`await llm(prompt, { schema?, system?, model?, label?, retries? })\` makes one model call with no tools or history. Without \`schema\` it returns text; with \`schema\` it returns the value checked against that JSON Schema, so do not parse it. \`system\` is an instruction separate from \`prompt\`. Without a \`#variant\`, \`llm()\` prefers the model's \`low\` variant, then \`minimal\`, then \`none\`, when available; pass \`model: "providerID/modelID#variant"\` to choose another, using \`tools.opencode.models\` for ids and variants. \`label\` titles the call in progress. \`retries\` allows 0–3 extra attempts on failure. Use it for text the script already has. After any usage or rate limit, no more calls start.`
 
 const instructionsKey = Instructions.Key.make("core/codemode-agents")
 const instructionsCodec = Schema.toCodecJson(Schema.String)
 
-/** The short guide to agent(), agents.start() and llm(), sent while the session's Code Mode has them. */
+/** The short guide to agent(), agent.start() and llm(), sent while the session's Code Mode has them. */
 export const instructions = (enabled: boolean, canSpawnAgents = true): Instructions.List =>
   Instructions.make({
     key: instructionsKey,
@@ -239,12 +292,15 @@ export const instructions = (enabled: boolean, canSpawnAgents = true): Instructi
     read: Effect.succeed(!enabled ? Instructions.removed : canSpawnAgents ? guide : llmOnlyGuide),
     render: {
       initial: (text) => text,
-      changed: (previous, current) => (previous === current ? undefined : current),
-      removed: () => "agent(), agents.start() and llm() are no longer available in Code Mode scripts.",
+      changed: (previous, current) =>
+        current === llmOnlyGuide && previous.startsWith("## agent()")
+          ? `agent() and agent.start() are no longer available in Code Mode scripts; llm() still is.\n\n${current}`
+          : current,
+      removed: () => "agent(), agent.start() and llm() are no longer available in Code Mode scripts.",
     },
   })
 
-/** The script's `agent`, `agents` and `llm` globals. */
+/** The script's `agent` (including `agent.start`) and `llm` globals. */
 export const extension = Extension.make({
   name: "agents",
   globals: {
@@ -253,10 +309,8 @@ export const extension = Extension.make({
         Effect.gen(function* () {
           const input = yield* parseAgent(args)
           const run = yield* runState
-          if (run.stopped !== undefined)
-            return yield* Effect.fail(
-              new Error(`agent() was not started: an earlier call hit a limit (${run.stopped}).`),
-            )
+          const stopped = stoppedError(run)
+          if (stopped !== undefined) return yield* Effect.fail(stopped)
           const implementation = yield* requireImplementation
           const execution = yield* CodeModeExecution.Service
           return yield* implementation.agent.start(input, execution).pipe(recordLimit(run), toError)
@@ -275,57 +329,54 @@ export const extension = Extension.make({
           const execution = yield* CodeModeExecution.Service
           yield* implementation.agent.cancel(data, execution)
         }),
-    }),
-    agents: {
-      start: Host.fn(
-        (args) =>
-          Effect.gen(function* () {
-            const parsed = yield* Effect.fromResult(parseOptionsResult(StartOptions, "agents.start", args[0]))
-            const run = yield* runState
-            const implementation = yield* requireImplementation
-            const execution = yield* CodeModeExecution.Service
-            if (run.stopped !== undefined)
-              return yield* Effect.fail(
-                new Error(`agent() was not started: an earlier call hit a limit (${run.stopped}).`),
+      properties: {
+        start: Host.fn(
+          (args) =>
+            Effect.gen(function* () {
+              const parsed = yield* Effect.fromResult(parseOptionsResult(StartOptions, "agent.start", args[0]))
+              const run = yield* runState
+              const implementation = yield* requireImplementation
+              const execution = yield* CodeModeExecution.Service
+              const stopped = stoppedError(run)
+              if (stopped !== undefined) return yield* Effect.fail(stopped)
+              const scope = Option.getOrUndefined(yield* Effect.serviceOption(Scope.Scope))
+              let registered = false
+              const register =
+                scope === undefined
+                  ? undefined
+                  : (created: Worker) => {
+                      if (registered) return Effect.void
+                      registered = true
+                      return Scope.addFinalizer(scope, Effect.suspend(() => created.close()).pipe(Effect.ignoreCause))
+                    }
+              // Pass `register` so implementations attach cleanup inside their own uninterruptible creation region,
+              // with a fallback registration here for implementations that do not invoke onStart.
+              const worker = yield* Effect.uninterruptibleMask((restore) =>
+                Effect.gen(function* () {
+                  const created = yield* restore(
+                    implementation
+                      .start(
+                        {
+                          ...(parsed?.agent === undefined ? {} : { agent: parsed.agent }),
+                          ...(parsed?.model === undefined ? {} : { model: parsed.model }),
+                          ...(parsed?.label === undefined ? {} : { label: parsed.label }),
+                          gate: (effect, retries = 0) => gateCall(run, "agent", retries, effect),
+                          ...(register === undefined ? {} : { onStart: register }),
+                        },
+                        execution,
+                      )
+                      .pipe(recordLimit(run), toError),
+                  )
+                  if (register !== undefined) yield* register(created)
+                  return created
+                }),
               )
-            const scope = Option.getOrUndefined(yield* Effect.serviceOption(Scope.Scope))
-            let registered = false
-            const register =
-              scope === undefined
-                ? undefined
-                : (created: Worker) => {
-                    if (registered) return Effect.void
-                    registered = true
-                    return Scope.addFinalizer(scope, Effect.suspend(() => created.close()).pipe(Effect.ignoreCause))
-                  }
-            // Pass `register` so implementations attach cleanup inside their own uninterruptible creation region,
-            // with a fallback registration here for implementations that do not invoke onStart.
-            const worker = yield* Effect.uninterruptibleMask((restore) =>
-              Effect.gen(function* () {
-                const created = yield* restore(
-                  implementation
-                    .start(
-                      {
-                        ...(parsed?.agent === undefined ? {} : { agent: parsed.agent }),
-                        ...(parsed?.model === undefined ? {} : { model: parsed.model }),
-                        ...(parsed?.effort === undefined ? {} : { effort: parsed.effort }),
-                        ...(parsed?.label === undefined ? {} : { label: parsed.label }),
-                        gate: (effect, retries = 0) => gateCall(run, "agent", retries, effect),
-                        ...(register === undefined ? {} : { onStart: register }),
-                      },
-                      execution,
-                    )
-                    .pipe(recordLimit(run), toError),
-                )
-                if (register !== undefined) yield* register(created)
-                return created
-              }),
-            )
-            return makeHandle(run, worker)
-          }),
-        { type: "async" },
-      ),
-    },
+              return makeHandle(run, worker)
+            }),
+          { type: "async" },
+        ),
+      },
+    }),
     llm: Host.fn(
       (args) =>
         Effect.gen(function* () {
@@ -339,7 +390,6 @@ export const extension = Extension.make({
               {
                 prompt: input.prompt,
                 ...(input.options?.model === undefined ? {} : { model: input.options.model }),
-                ...(input.options?.effort === undefined ? {} : { effort: input.options.effort }),
                 ...(input.options?.system === undefined ? {} : { system: input.options.system }),
                 ...(output === undefined ? {} : { output }),
               },
@@ -355,13 +405,12 @@ export const extension = Extension.make({
 
 /** A row for the execute call's progress, like fetch's: which global ran, and with what. */
 export const display = (name: string, args: ReadonlyArray<unknown>) => {
-  if (name === "agents.start") {
+  if (name === "agent.start") {
     const options = isRecord(args[0]) ? args[0] : {}
     return {
       ...(typeof options.label === "string" ? { label: options.label } : {}),
       ...(typeof options.agent === "string" ? { agent: options.agent } : {}),
       ...(typeof options.model === "string" ? { model: options.model } : {}),
-      ...(typeof options.effort === "string" ? { effort: options.effort } : {}),
     }
   }
   const prompt = typeof args[0] === "string" ? args[0] : ""
@@ -371,7 +420,6 @@ export const display = (name: string, args: ReadonlyArray<unknown>) => {
     ...(typeof options.label === "string" ? { label: options.label } : {}),
     ...(name === "agent" && typeof options.agent === "string" ? { agent: options.agent } : {}),
     ...(typeof options.model === "string" ? { model: options.model } : {}),
-    ...(typeof options.effort === "string" ? { effort: options.effort } : {}),
     ...(options.schema !== undefined ? { schema: true } : {}),
   }
 }
@@ -397,11 +445,22 @@ export function output(schema: unknown): Result.Result<Output, string> {
   if (!isRecord(schema)) return Result.fail("schema must be a JSON Schema object.")
   // A script's JSON Schema is a boundary value: the codec below is what checks that it is usable.
   const json = schema as JsonSchema.JsonSchema
-  const wrapped = json.type !== "object"
-  const root: JsonSchema.JsonSchema = wrapped
-    ? { type: "object", properties: { value: json }, required: ["value"], additionalProperties: false }
-    : json
-  return compile(root, wrapped)
+  if (json.type === "object") return compile(json, false)
+  // Refs such as `#/$defs/item` resolve against the root, so definitions and root-only keywords move up to the wrapper.
+  const { $schema, $id, $defs, definitions, ...value } = json
+  return compile(
+    {
+      ...($schema === undefined ? {} : { $schema }),
+      ...($id === undefined ? {} : { $id }),
+      type: "object",
+      properties: { value },
+      required: ["value"],
+      additionalProperties: false,
+      ...($defs === undefined ? {} : { $defs }),
+      ...(definitions === undefined ? {} : { definitions }),
+    },
+    true,
+  )
 }
 
 /** Checks a model's answer against `output`; the failure lists what to fix, for the model to try again. */
@@ -449,6 +508,13 @@ const requireImplementation = Effect.gen(function* () {
   return yield* Effect.fail(new Error("agent() and llm() are not available in this session."))
 })
 
+const notStarted = (kind: "agent" | "llm", stopped: string) =>
+  `${kind}() was not started: an earlier call hit a limit (${stopped}).`
+
+/** The error a call fails with once an earlier call hit a usage or rate limit. */
+const stoppedError = (run: RunState) =>
+  run.stopped === undefined ? undefined : new Error(notStarted("agent", run.stopped))
+
 const recordLimit =
   (run: RunState) =>
   <A>(effect: Effect.Effect<A, CallError>) =>
@@ -467,28 +533,20 @@ const toError = <A>(effect: Effect.Effect<A, CallError>) =>
 // stops the run from starting more calls of either kind: they would fail the same way.
 const gateCall = <A>(run: RunState, kind: "agent" | "llm", retries: number, call: Effect.Effect<A, CallError>) =>
   Effect.gen(function* () {
-    if (run.stopped !== undefined)
-      return yield* new CallError({
-        message: `${kind}() was not started: an earlier call hit a limit (${run.stopped}).`,
-        limit: true,
-      })
+    if (run.stopped !== undefined) return yield* new CallError({ message: notStarted(kind, run.stopped), limit: true })
     const attempt = Effect.suspend(() =>
       run.stopped === undefined
         ? call
         : Effect.fail(new CallError({ message: `an earlier call hit a limit (${run.stopped})`, limit: true })),
     )
-    return yield* attempt.pipe(Effect.retry({ times: retries, while: (error) => !error.limit }), recordLimit(run))
+    return yield* attempt.pipe(
+      Effect.retry({ times: retries, while: (error) => !error.limit && error.retryable !== false }),
+      recordLimit(run),
+    )
   })
 
 const runCall = (run: RunState, kind: "agent" | "llm", retries: number, call: Effect.Effect<unknown, CallError>) =>
   gateCall(run, kind, retries, call).pipe(toError)
-
-// A handle's own asynchronous method: returning an Effect inside Effect.succeed hands the script a Promise rather
-// than blocking the VM synchronously (matching CodeModeBun's BunFile methods).
-const later =
-  <Args extends ReadonlyArray<unknown>, A, E, R>(run: (...args: Args) => Effect.Effect<A, E, R>) =>
-  (...args: Args) =>
-    Effect.succeed(run(...args))
 
 const makeHandle = (run: RunState, worker: Worker) => ({
   id: worker.id,
@@ -498,8 +556,8 @@ const makeHandle = (run: RunState, worker: Worker) => ({
     if (Result.isFailure(parsed)) return Effect.fail(parsed.failure)
     const parsedOutput = parseOutputResult("handle.ask", parsed.success.options?.schema)
     if (Result.isFailure(parsedOutput)) return Effect.fail(parsedOutput.failure)
-    if (run.stopped !== undefined)
-      return Effect.fail(new Error(`agent() was not started: an earlier call hit a limit (${run.stopped}).`))
+    const stopped = stoppedError(run)
+    if (stopped !== undefined) return Effect.fail(stopped)
     const retries = parsed.success.options?.retries
     return worker
       .ask({
@@ -515,12 +573,10 @@ const makeHandle = (run: RunState, worker: Worker) => ({
 })
 
 const Retries = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))
-const EffortSchema = Schema.Literals(EFFORTS)
 
 const StartOptions = Schema.Struct({
   agent: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
-  effort: Schema.optional(EffortSchema),
   label: Schema.optional(Schema.String),
 })
 
@@ -529,18 +585,10 @@ const AskOptions = Schema.Struct({
   retries: Schema.optional(Retries),
 })
 
-const AgentOptions = Schema.Struct({
-  agent: Schema.optional(Schema.String),
-  model: Schema.optional(Schema.String),
-  effort: Schema.optional(EffortSchema),
-  label: Schema.optional(Schema.String),
-  schema: Schema.optional(Schema.Unknown),
-  retries: Schema.optional(Retries),
-})
+const AgentOptions = Schema.Struct({ ...StartOptions.fields, ...AskOptions.fields })
 
 const LlmOptions = Schema.Struct({
   model: Schema.optional(Schema.String),
-  effort: Schema.optional(EffortSchema),
   system: Schema.optional(Schema.String),
   label: Schema.optional(Schema.String),
   schema: Schema.optional(Schema.Unknown),
@@ -590,7 +638,6 @@ const parseAgent = (args: ReadonlyArray<unknown>) =>
       prompt: input.prompt,
       ...(input.options?.agent === undefined ? {} : { agent: input.options.agent }),
       ...(input.options?.model === undefined ? {} : { model: input.options.model }),
-      ...(input.options?.effort === undefined ? {} : { effort: input.options.effort }),
       ...(input.options?.label === undefined ? {} : { label: input.options.label }),
       ...(output === undefined ? {} : { output }),
       retries: input.options?.retries ?? 0,
