@@ -64,6 +64,7 @@ opencode's history is the source of truth; Vibe's session is a cache that must m
 - Tool results with no held call to answer (a crash, a restart, a stop between steps) are added to the same Vibe session as text, when they belong to the calls of Vibe's last reply (`calls`). Results of another model's calls mean Vibe missed its replies, so the history goes in a new session as above.
 - **Prompt cache.** Adding to a Vibe session keeps Mistral's cache; a new session loses it for the whole conversation. Tools open every request, so they are declared in one fixed order, down to the keys of their schemas: Vibe sorts those keys in a session it resumed but not in one it started. Vibe sends its session ID as `x-affinity`, which survives a resume in another process.
 - A new system prompt applies on `session/resume` with `interruptLeftTurn: true`, but Vibe silently ignores it for the session that is already open. So the provider opens an `ephemeral` session first, which leaves nothing on disk. A new model or effort is written to the live session; `resume` rejects a `model` field.
+- Every `session/start` names `project: { kind: "none" }`. From 3.2.10, a start that leaves the field out stamps the local project whose folder holds the `cwd`, filing opencode's sessions under the user's checkout in Vibe's own project store and applying that project's settings. Every supported release takes the field, so it is sent whatever the version.
 - opencode's compaction can leave the same number of user messages, so the start of the history Vibe saw is saved as a hash (`anchor`) next to `userSeen`.
 - Once a day an idle process deletes the Vibe sessions that a resync left behind and those unused for 30 days. A later message starts a new one from opencode's history, without its old reasoning and images.
 - The log has a line for each process start and each rebuilt session with its reason, and a warning when a step soon after another misses the prompt cache.
@@ -91,7 +92,7 @@ After a failed stream Vibe clears the same entry and streams the retry into it, 
 
 ## Versions
 
-`contract.json` holds the minimum and tested Vibe versions, the socket protocol version and the Vibe files worth watching. The probe enforces the minimum only. For a newer release run `scripts/vibe-check.sh`, and raise `testedMax` only after `scripts/vibe-canary.py` passes on it. The canary also runs Vibe against a fake model on this machine, to check that each request starts with the whole one before it and that the longest result arrives whole.
+`contract.json` holds the minimum and tested Vibe versions, the socket protocol version and the Vibe files worth watching. The probe enforces the minimum only. For a newer release run `scripts/vibe-check.sh`, and raise `testedMax` only after `scripts/vibe-canary.py` passes on it. The canary also runs Vibe against a fake model on this machine, to check that each request starts with the whole one before it and that the longest result arrives whole. It creates a local project over its own working folder first, so that a start naming no project really would be stamped, and then checks that the `project: { kind: "none" }` the provider sends leaves the session unstamped.
 
 Tests run the real client against a fake `vibe-app-server`; the fixtures are recordings from 3.2.0.
 

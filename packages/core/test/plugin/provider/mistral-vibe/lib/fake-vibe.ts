@@ -135,7 +135,10 @@ lines.on("line", async (line) => {
       })
     // Recorded for tests: the fake is a separate process, so a file is the only way out
     if (process.env.FAKE_VIBE_LOG)
-      appendFileSync(process.env.FAKE_VIBE_LOG, JSON.stringify({ method: message.method, agentConfig }) + "\n")
+      appendFileSync(
+        process.env.FAKE_VIBE_LOG,
+        JSON.stringify({ method: message.method, agentConfig, project: message.params.project }) + "\n",
+      )
   }
   if (message.method === "session/start" && mode === "signed-out")
     return write({

@@ -687,6 +687,11 @@ export function make(deps: Dependencies): Interface {
     state.effort = request.effort
   }
 
+  // opencode's sessions are not Vibe projects: Vibe 3.2.10 stamps the local project of the folder holding the cwd when
+  // `project` is absent, filing the session under the user's checkout in Vibe's own project store and applying that
+  // project's settings to it. `none` keeps it unstamped, as it was before that release.
+  const noProject = { kind: "none" } as const
+
   const agentConfig = (system: string, process: VibeProcess.Interface) => ({
     cwd: deps.cwd,
     systemPrompt: system,
@@ -721,6 +726,7 @@ export function make(deps: Dependencies): Interface {
         await process.rpc.request("session/start", {
           agentConfig: agentConfig(system, process),
           kind: "ephemeral",
+          project: noProject,
           sessionOnly: true,
           historyLimit: 1,
         })
@@ -763,6 +769,7 @@ export function make(deps: Dependencies): Interface {
       agentConfig: agentConfig(system, process),
       model: request.model,
       ...(request.effort ? { reasoningEffort: request.effort } : {}),
+      project: noProject,
       sessionOnly: true,
       historyLimit: 1,
     })
@@ -906,6 +913,7 @@ export function make(deps: Dependencies): Interface {
         agentConfig: agentConfig(systemPrompt(request.prompt, []), process),
         model: request.model,
         ...(request.effort ? { reasoningEffort: request.effort } : {}),
+        project: noProject,
         sessionOnly: true,
         historyLimit: 1,
       })

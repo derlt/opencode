@@ -72,6 +72,17 @@ def user_key() -> str | None:
     return None
 
 
+def remove_tree(path: Path) -> None:
+    """Vibe writes its home read-only, so the write bit goes back on before the tree is removed."""
+    for root, folders, files in os.walk(path):
+        for name in folders + files:
+            try:
+                os.chmod(Path(root, name), 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 class Client:
     def __init__(self, proc, sock_calls, notes):
         self.proc = proc
@@ -205,7 +216,8 @@ async def check_requests(args, record):
     wait = max(args.timeout, 45)
 
     async def start():
-        out = await client.call("session/start", {"agentConfig": config, "sessionOnly": True, "historyLimit": 1}, wait)
+        out = await client.call("session/start", {"agentConfig": config, "project": {"kind": "none"},
+                                                 "sessionOnly": True, "historyLimit": 1}, wait)
         return out["state"]["session"]["id"]
 
     async def turn(sid, text):
@@ -262,7 +274,7 @@ async def check_requests(args, record):
         read_task.cancel()
         sock.close()
         http.close()
-        shutil.rmtree(tmp, ignore_errors=True)
+        remove_tree(tmp)
 
 
 async def run(args, results):
@@ -391,13 +403,25 @@ async def check_calls(args, results, record):
         except Exception as e:
             record("config/read", False, str(e))
 
+        # Vibe 3.2.10 stamps the local project whose folder holds the cwd when a start names no project, and refuses an
+        # `agentConfig` key it does not know. Neither may reach opencode's sessions, so the check below needs the stamp
+        # to be possible: a folder no local project covers is never stamped, whatever the release does.
+        try:
+            await client.call("projects/create", {"rootPath": str(cwd), "name": "canary"},
+                              timeout=args.timeout)
+            record("projects/create (the stamp can happen)", True, str(cwd))
+        except Exception as e:
+            record("projects/create (the stamp can happen)", False, str(e))
+
         try:
             started = await client.call("session/start", {
                 "agentConfig": {"cwd": str(cwd), "systemPrompt": "canary",
                                 "approvalPolicy": "auto-approve",
                                 "disabledTools": ["re:.*"], "headless": True},
-                # Exactly what the provider sends: the model, and no reasoningEffort unless a variant is picked.
+                # Exactly what the provider sends: the model, no reasoningEffort unless a variant is picked, and
+                # `project: none` rather than no project, which Vibe 3.2.10 stamps with the cwd's local project.
                 **({"model": chosen[0]} if chosen else {}),
+                "project": {"kind": "none"},
                 "sessionOnly": True}, timeout=max(args.timeout, 45))
             state = started.get("state") or {}
             sid = (state.get("session") or {}).get("id") or state.get("sessionId")
@@ -405,6 +429,7 @@ async def check_calls(args, results, record):
         except Exception as e:
             record("session/start with opencode's tool names", False, str(e))
             record("session/context/inject", False, "skipped")
+            record("a session started with project none stays unstamped", False, "skipped")
             record("session/delete", False, "skipped")
             return
 
@@ -428,13 +453,27 @@ async def check_calls(args, results, record):
         except Exception as e:
             record("session/context/inject (content-block list)", False, str(e))
 
+        # Vibe 3.2.10 stamps the local project whose folder holds the cwd when a start names none, filing the session
+        # under the user's checkout. The provider sends `project: {kind: "none"}`, which must leave it unstamped: a
+        # release that ignores or drops the field would put opencode's sessions in Vibe's project store instead. Read
+        # after the inject, because a start writes the session's metadata only once something else does.
+        try:
+            read = await client.call("session/read", {"sessionId": sid}, timeout=args.timeout)
+            project = ((read.get("state") or {}).get("session") or {}).get("project")
+            record("a session started with project none stays unstamped",
+                   project is None or (isinstance(project, dict) and project.get("kind") == "none"),
+                   f"project {json.dumps(project)}")
+        except Exception as e:
+            record("a session started with project none stays unstamped", False, str(e))
+
         # One process serves many sessions in turn. A resume of the session that is already open ignores its new
         # agentConfig, so the provider opens an ephemeral one in between.
         try:
             config = {"cwd": str(cwd), "systemPrompt": "canary two", "approvalPolicy": "auto-approve",
                       "disabledTools": ["re:.*"], "headless": True}
             other = await client.call("session/start", {
-                "agentConfig": config, "kind": "ephemeral", "sessionOnly": True, "historyLimit": 1},
+                "agentConfig": config, "kind": "ephemeral", "project": {"kind": "none"},
+                "sessionOnly": True, "historyLimit": 1},
                 timeout=max(args.timeout, 45))
             other_id = ((other.get("state") or {}).get("session") or {}).get("id")
             back = await client.call("session/resume", {
@@ -486,7 +525,7 @@ async def check_calls(args, results, record):
         server.close()
         read_task.cancel()
         err_task.cancel()
-        shutil.rmtree(tmp, ignore_errors=True)
+        remove_tree(tmp)
 
 
 def main():

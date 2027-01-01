@@ -351,8 +351,8 @@ describe("VibeSessions", () => {
     }
   })
 
-  test("a session on 3.2.2 turns Vibe's todo plan off, and older Vibe is never sent the field it refuses", async () => {
-    type Opening = { method: string; agentConfig: { todoPlan?: boolean } }
+  test("a session on 3.2.2 turns Vibe's todo plan off, every start names no project, and older Vibe is never sent a field it refuses", async () => {
+    type Opening = { method: string; agentConfig: { todoPlan?: boolean }; project?: { kind?: string } }
     const log = join(await mkdtemp(join(tmpdir(), "fake-vibe-")), "sessions.log")
 
     // 3.2.0 and 3.2.1 forbid an `agentConfig` field they do not know, so these steps only finish without it
@@ -392,6 +392,9 @@ describe("VibeSessions", () => {
       .map((line) => JSON.parse(line) as Opening)
     const starts = openings.filter((entry) => entry.method === "session/start")
     expect(starts.map((entry) => entry.agentConfig.todoPlan)).toEqual([undefined, undefined, false])
+    // 3.2.10 stamps the local project of the cwd when a start names none, so every start names `none`. Every release
+    // this provider supports takes the field, so it is sent whatever the version.
+    expect(starts.map((entry) => entry.project)).toEqual(starts.map(() => ({ kind: "none" })))
     const resumes = openings.filter((entry) => entry.method === "session/resume")
     expect(resumes.map((entry) => entry.agentConfig.todoPlan)).toEqual([false])
   })
