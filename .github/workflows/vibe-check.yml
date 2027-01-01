@@ -1,0 +1,45 @@
+# Runs the mistral-vibe provider tests, typecheck and lint on a GitHub-hosted runner.
+#
+# The upstream check.yml and check-test.yml queue their Linux jobs on `blacksmith-*` self-hosted runners, which this
+# fork does not have, so neither ever starts here. This workflow needs nothing but GitHub's own runners, and is meant
+# to be deleted once the pull request it guards is merged.
+name: vibe-check
+
+on:
+  pull_request:
+    paths:
+      - "packages/core/src/plugin/provider/mistral-vibe/**"
+      - "packages/core/test/plugin/provider/mistral-vibe/**"
+      - ".github/workflows/vibe-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vibe:
+    name: mistral-vibe
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 2
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Provider tests
+        working-directory: packages/core
+        run: bun run test test/plugin/provider/mistral-vibe
+
+      - name: Typecheck
+        working-directory: packages/core
+        run: bun run typecheck:tsc
+
+      - name: Lint changed files
+        run: bun run lint:changed HEAD^1
